@@ -19,7 +19,7 @@ from walter_rl.assets.payloads import available_payloads
 from walter_rl.control.full_body_pd.env import TaskName, make_pd_env
 from walter_rl.control.full_body_pd.policy import FullBodyPdPolicy
 
-_TASKS = ("flat", "rough", "rough-test", "stairs")
+_TASKS = ("flat", "rough", "rough-test", "stairs", "teacher", "course")
 
 
 def main() -> None:

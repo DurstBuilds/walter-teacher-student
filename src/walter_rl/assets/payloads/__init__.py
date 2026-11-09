@@ -26,13 +26,13 @@ class Payload:
   quat: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
 
 
-# Mount the rider on the head. The top face is z = 0.09 m and +x faces forward.
+# Mount the rider on the long front segment. The box top is z = 0.09 m.
 _PAYLOADS: dict[str, Payload] = {
   "rider": Payload(
     name="rider",
     xml_path=_PAYLOAD_DIR / "rider.xml",
-    parent_body="head",
-    pos=(0.1, 0.0, 0.09),
+    parent_body="front_torso",
+    pos=(0.23, 0.0, 0.09),
   ),
 }
 

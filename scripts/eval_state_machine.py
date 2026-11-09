@@ -25,9 +25,6 @@ from walter_rl.assets.walter_fs.walter_constants import NOMINAL_ROOT_HEIGHT
 from walter_rl.rl.ppo import state_machine_ppo_runner_cfg
 from walter_rl.rl.state_machine_env import StateMachineEnv
 from walter_rl.rl.vecenv import StateMachineVecEnv
-from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
-  walter_fs_state_machine_env_cfg,
-)
 from walter_rl.tasks.velocity.mdp.rewards import climb_gate
 
 _COMMAND_MPS = 1.0
@@ -57,6 +54,10 @@ class _Rollout:
 
 def main() -> None:
   """Run the requested evaluation and print one line per result."""
+  raise SystemExit(
+    "State-machine env config was removed from env_cfgs.py; "
+    "this script is disabled."
+  )
   args = _parse_args()
   device = _resolve_device(args.device)
   if args.mode in ("probe", "both"):

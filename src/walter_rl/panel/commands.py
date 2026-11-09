@@ -8,13 +8,17 @@ from pathlib import Path
 
 from walter_rl.assets.payloads import available_payloads
 from walter_rl.panel.paths import is_checkpoint_path
-from walter_rl.rl.checkpoint_kind import is_teacher_checkpoint
+from walter_rl.rl.checkpoint_kind import (
+  is_privileged_teacher_checkpoint,
+  is_teacher_checkpoint,
+)
 
-_TASKS = ("flat", "rough", "rough-test", "stairs")
+_TASKS = ("flat", "rough", "rough-test", "stairs", "teacher", "course")
 _POLICIES = ("pd", "smooth-tumble", "checkpoint")
 _VIEWERS = ("viser", "native")
 _DEVICES = ("auto", "cuda:0", "cpu")
 _MODES = ("new", "resume")
+_ROLES = ("teacher", "student")
 _MAX_ENVS = 16384
 _MAX_ITERS = 100_000
 _SUMMARY_LIMIT = 240
@@ -36,19 +40,27 @@ def play_command(root: Path, body: dict) -> list[str]:
 
 
 def train_command(root: Path, body: dict) -> list[str]:
-  """Return the argv for a new or continued training run."""
+  """Return the argv for a privileged-teacher run.
+
+  Student training is identified in the page and rejected here until a
+  student trainer exists.
+  """
+  role = _choice(body, "role", _ROLES, "Choose teacher or student training.")
+  if role == "student":
+    raise PanelError("Student training is not implemented yet.")
+  if body.get("teacher_only_reward"):
+    raise PanelError("The privileged teacher does not use a teacher-only reward.")
   mode = _choice(body, "mode", _MODES, "Choose a new run or a checkpoint.")
-  task = _choice(body, "task", _TASKS, "Choose a scene.")
   robots = _count(body, "num_envs", _MAX_ENVS, "Number of robots")
   updates = _count(body, "max_iterations", _MAX_ITERS, "Updates")
   device = _choice(body, "device", _DEVICES, "Choose a processor.")
-  command = _train_base(root, task, robots, updates)
-  _append_teacher(command, body)
+  command = _train_base(root, robots, updates)
+  command.append("--teacher")
   _append_command_ranges(command, body)
   if device != "auto":
     command.extend(["--device", device])
   if mode == "resume":
-    command.extend(["--resume", str(checkpoint_file(root, body.get("checkpoint")))])
+    command.extend(["--resume", str(_teacher_checkpoint(root, body.get("checkpoint")))])
   return command
 
 
@@ -130,13 +142,14 @@ def _tumble_command(
   return command
 
 
-def _train_base(root: Path, task: str, robots: int, updates: int) -> list[str]:
-  """argv shared by a new run and a continued run."""
+def _train_base(root: Path, robots: int, updates: int) -> list[str]:
+  """argv shared by a new teacher run and a continued one.
+
+  ``--teacher`` ignores ``--task`` and always builds the teacher grid.
+  """
   return [
     sys.executable,
     str(root / "scripts" / "train.py"),
-    "--task",
-    task,
     "--num-envs",
     str(robots),
     "--max-iterations",
@@ -144,20 +157,12 @@ def _train_base(root: Path, task: str, robots: int, updates: int) -> list[str]:
   ]
 
 
-def _append_teacher(command: list[str], body: dict) -> None:
-  """Add the teacher flag, and the teacher-only reward flag, when selected."""
-  teacher = body.get("teacher", False)
-  if not isinstance(teacher, bool):
-    raise PanelError("Teacher must be on or off.")
-  only_teacher = body.get("teacher_only_reward", False)
-  if not isinstance(only_teacher, bool):
-    raise PanelError("Teacher-only reward must be on or off.")
-  if only_teacher and not teacher:
-    raise PanelError("Reward only teacher tracking needs the PD teacher.")
-  if teacher:
-    command.append("--teacher")
-  if only_teacher:
-    command.append("--teacher-only-reward")
+def _teacher_checkpoint(root: Path, raw: object) -> Path:
+  """Resolve a checkpoint from a privileged-teacher run."""
+  path = checkpoint_file(root, raw)
+  if not is_privileged_teacher_checkpoint(path):
+    raise PanelError("Choose a privileged teacher checkpoint.")
+  return path
 
 
 def _append_command_ranges(command: list[str], body: dict) -> None:

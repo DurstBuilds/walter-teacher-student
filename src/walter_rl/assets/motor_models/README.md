@@ -63,7 +63,7 @@ WaLTER does this in `walter_fs/walter_constants.py` with the peak envelope:
 | Joint | Motor | Extra gear |
 | --- | --- | --- |
 | Hip | `ak70_10_kv100` | 33 |
-| Knee | `ak80_64_kv80` | 1.6 |
+| Knee | `ak80_64_kv80` | 1.64 |
 | Wheel | `ak10_9_v2_kv60` | 1 |
 
 ## Add a motor

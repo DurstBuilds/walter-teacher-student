@@ -26,10 +26,12 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   walter_fs_flat_env_cfg,
   walter_fs_rough_env_cfg,
   walter_fs_rough_test_env_cfg,
+  walter_fs_course_env_cfg,
   walter_fs_stairs_env_cfg,
+  walter_fs_teacher_terrain_env_cfg,
 )
 
-TaskName = Literal["flat", "rough", "rough-test", "stairs"]
+TaskName = Literal["flat", "rough", "rough-test", "stairs", "teacher", "course"]
 
 _EASY_NOISE_M = (0.02, 0.04)
 _CFG_FOR_TASK = {
@@ -37,6 +39,8 @@ _CFG_FOR_TASK = {
   "rough": walter_fs_rough_env_cfg,
   "rough-test": walter_fs_rough_test_env_cfg,
   "stairs": walter_fs_stairs_env_cfg,
+  "teacher": walter_fs_teacher_terrain_env_cfg,
+  "course": walter_fs_course_env_cfg,
 }
 
 

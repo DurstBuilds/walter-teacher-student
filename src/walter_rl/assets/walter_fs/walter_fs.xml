@@ -6,102 +6,116 @@
       <geom contype="0" conaffinity="0" group="2" density="0" rgba="0.694118 0.65098 0.533333 1"/>
     </default>
     <default class="collision">
-      <geom group="3" density="0" rgba="0.9 0.2 0.2 1"/>
+      <geom group="3" density="0"/>
     </default>
   </default>
 
   <asset>
-    <texture type="2d" name="wheel_texture" file="wheel.png"/>
+    <texture type="2d" colorspace="linear" name="wheel_texture" file="wheel.png"/>
     <material name="wheel" texture="wheel_texture" specular="0.12" shininess="0.35"/>
-    <mesh name="thigh_vis_mesh" file="visual/thigh_vis_mesh.obj" inertia="exact"/>
-    <mesh name="thigh_right_vis_mesh" file="visual/thigh_vis_mesh.obj" scale="1 -1 1" inertia="exact"/>
-    <mesh name="shin_vis_mesh" file="visual/shin_vis_mesh.obj" inertia="exact"/>
-    <mesh name="shin_right_vis_mesh" file="visual/shin_vis_mesh.obj" scale="1 -1 1" inertia="exact"/>
-    <mesh name="wheel_vis_mesh" file="visual/wheel_vis_mesh.obj" inertia="exact"/>
-    <mesh name="wheel_right_vis_mesh" file="visual/wheel_vis_mesh.obj" scale="1 -1 1" inertia="exact"/>
+    <mesh name="rearbody_vis_mesh" file="visual/rearbody_vis_mesh.obj" inertia="exact"/>
+    <mesh name="frontbody_vis_mesh" file="visual/frontbody_vis_mesh.obj" inertia="exact"/>
+    <mesh name="roofrack_vis_mesh" file="visual/roofrack_vis_mesh.obj" inertia="convex"/>
+    <mesh name="thigh_right_vis_mesh" file="visual/thigh_vis_mesh.obj" inertia="exact" scale="1 -1 1"/>
+    <mesh name="shin_right_vis_mesh" file="visual/shin_vis_mesh.obj" inertia="exact" scale="1 -1 1"/>
+    <mesh name="wheel_right_vis_mesh" file="visual/wheel_vis_mesh.obj" inertia="exact" scale="1 -1 1"/>
+    <mesh name="thigh_vis_mesh" content_type="model/obj" file="visual/thigh_vis_mesh.obj" inertia="exact"/>
+    <mesh name="shin_vis_mesh" content_type="model/obj" file="visual/shin_vis_mesh.obj" inertia="exact"/>
+    <mesh name="wheel_vis_mesh" content_type="model/obj" file="visual/wheel_vis_mesh.obj" inertia="exact"/>
   </asset>
 
   <worldbody>
-    <!-- +x is forward. Root is the long rear segment; the short box is the head. -->
-    <body name="torso" pos="0 0 0.5">
+    <body name="back_torso" pos="0 0 0.5">
       <joint name="root" type="free"/>
-      <geom name="torso_vis" class="visual" type="box" size="0.23 0.15 0.09" rgba="0.658824 0.596078 0.505882 1" mass="25.91"/>
-      <body name="br_thigh" pos="-0.108 -0.15 0">
-        <joint name="br_hip" axis="0 1 0" armature="5.12" damping="2"/>
-        <geom name="br_thigh_vis" class="visual" type="mesh" mesh="thigh_right_vis_mesh" pos="0 -0.039448 0" quat="0 0 0.707107 -0.707107" rgba="0.658824 0.596078 0.505882 1" mass="5.25"/>
-        <body name="br_shin" pos="0 -0.057673 -0.180975">
-          <joint name="br_knee" axis="0 1 0" armature="2.88" damping="2"/>
-          <geom name="br_shin_vis" class="visual" type="mesh" mesh="shin_right_vis_mesh" rgba="0.658824 0.596078 0.505882 1" mass="5.76"/>
-          <body name="br_wheel1" pos="0.1137 -0.0471 0">
-            <joint name="br_axle1" axis="0 1 0" armature="0.18" damping="2"/>
-            <geom name="br_wheel1_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" solref="-80800 -112"/>
-            <geom name="br_wheel1_vis" class="visual" type="mesh" mesh="wheel_right_vis_mesh" quat="0.707107 0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
-          </body>
-          <body name="br_wheel2" pos="-0.1137 -0.0471 0">
-            <joint name="br_axle2" axis="0 1 0" armature="0.18" damping="2"/>
-            <geom name="br_wheel2_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" solref="-80800 -112"/>
-            <geom name="br_wheel2_vis" class="visual" type="mesh" mesh="wheel_right_vis_mesh" quat="0.707107 0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
-          </body>
-        </body>
-      </body>
-      <body name="bl_thigh" pos="-0.108 0.15 0">
-        <joint name="bl_hip" axis="0 1 0" armature="5.12" damping="2"/>
-        <geom name="bl_thigh_vis" class="visual" type="mesh" mesh="thigh_vis_mesh" pos="0 0.039448 0" quat="0 0 0.707107 0.707107" rgba="0.658824 0.596078 0.505882 1" mass="5.25"/>
-        <body name="bl_shin" pos="0 0.057673 -0.180975">
-          <joint name="bl_knee" axis="0 1 0" armature="2.88" damping="2"/>
-          <geom name="bl_shin_vis" class="visual" type="mesh" mesh="shin_vis_mesh" rgba="0.658824 0.596078 0.505882 1" mass="5.76"/>
-          <body name="bl_wheel1" pos="0.1137 0.0471 0">
-            <joint name="bl_axle1" axis="0 1 0" armature="0.18" damping="2"/>
-            <geom name="bl_wheel1_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" solref="-80800 -112"/>
-            <geom name="bl_wheel1_vis" class="visual" type="mesh" mesh="wheel_vis_mesh" quat="0.707107 -0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
-          </body>
-          <body name="bl_wheel2" pos="-0.1137 0.0471 0">
-            <joint name="bl_axle2" axis="0 1 0" armature="0.18" damping="2"/>
-            <geom name="bl_wheel2_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" solref="-80800 -112"/>
-            <geom name="bl_wheel2_vis" class="visual" type="mesh" mesh="wheel_vis_mesh" quat="0.707107 -0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
-          </body>
-        </body>
-      </body>
-      <body name="head" pos="0.4054 0 0">
-        <joint name="waist" pos="-0.15 0 0" axis="1 0 0" range="-0.436332 0.436332" stiffness="10" damping="1"/>
-        <geom name="head_vis" class="visual" type="box" size="0.15 0.15 0.09" rgba="0.658824 0.596078 0.505882 1" mass="18.79"/>
-        <body name="fr_thigh" pos="0.027 -0.15 0">
-          <joint name="fr_hip" axis="0 1 0" armature="5.12" damping="2"/>
-          <geom name="fr_thigh_vis" class="visual" type="mesh" mesh="thigh_right_vis_mesh" pos="0 -0.039448 0" quat="0 0 0.707107 -0.707107" rgba="0.658824 0.596078 0.505882 1" mass="5.25"/>
+      <geom name="back_torso_col" class="collision" size="0.15 0.15 0.09" type="box"/>
+      <geom name="back_torso_vis" class="visual" pos="0.164942 0 0" quat="0.5 0.5 0.5 0.5" type="mesh" mass="18.79" mesh="rearbody_vis_mesh"/>
+      <body name="front_torso" pos="0.164942 0 0">
+        <joint name="waist" pos="0 0 0" axis="1 0 0" stiffness="10" range="-0.436332 0.436332" damping="1"/>
+        <geom name="front_torso_col" class="collision" size="0.23 0.15 0.09" pos="0.23 0 0" type="box"/>
+        <geom name="front_torso_vis" class="visual" pos="0 0 0" quat="0.5 0.5 0.5 0.5" type="mesh" mass="25.91" mesh="frontbody_vis_mesh"/>
+        <geom name="front_torso_vis_roofrack" class="visual" pos="0 0 0.073025" quat="0 0 0.707107 0.707107" type="mesh" mass="2.26796185" rgba="0 0 0 1" mesh="roofrack_vis_mesh"/>
+        <body name="fr_thigh" pos="0.366624 -0.150114 0">
+          <joint name="fr_hip" pos="0 0 0" axis="0 1 0" armature="8.20561" damping="0" frictionloss="30"/>
+          <geom name="fr_thigh_col" class="collision" size="0.03 0.0904875" pos="0 -0.03 -0.08" type="capsule"/>
+          <geom name="fr_thigh_vis" class="visual" quat="0 0 0.707107 -0.707107" type="mesh" mass="5.25" mesh="thigh_right_vis_mesh"/>
           <body name="fr_shin" pos="0 -0.057673 -0.180975">
-            <joint name="fr_knee" axis="0 1 0" armature="2.88" damping="2"/>
-            <geom name="fr_shin_vis" class="visual" type="mesh" mesh="shin_right_vis_mesh" rgba="0.658824 0.596078 0.505882 1" mass="5.76"/>
+            <joint name="fr_knee" pos="0 0 0" axis="0 1 0" armature="0.621887" damping="0" frictionloss="14"/>
+            <geom name="fr_shin_col" class="collision" size="0.03 0.108" pos="0 -0.03 0" quat="0.707107 0 0.707107 0" type="capsule"/>
+            <geom name="fr_shin_vis" class="visual" type="mesh" mass="5.76" mesh="shin_right_vis_mesh"/>
             <body name="fr_wheel1" pos="0.1137 -0.0471 0">
-              <joint name="fr_axle1" axis="0 1 0" armature="0.18" damping="2"/>
-              <geom name="fr_wheel1_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" solref="-80800 -112"/>
-              <geom name="fr_wheel1_vis" class="visual" type="mesh" mesh="wheel_right_vis_mesh" quat="0.707107 0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
+              <joint name="fr_axle1" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+              <geom name="fr_wheel1_col" class="collision" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+              <geom name="fr_wheel1_vis" class="visual" pos="0 0 0" quat="0.707107 0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_right_vis_mesh"/>
             </body>
             <body name="fr_wheel2" pos="-0.1137 -0.0471 0">
-              <joint name="fr_axle2" axis="0 1 0" armature="0.18" damping="2"/>
-              <geom name="fr_wheel2_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" solref="-80800 -112"/>
-              <geom name="fr_wheel2_vis" class="visual" type="mesh" mesh="wheel_right_vis_mesh" quat="0.707107 0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
+              <joint name="fr_axle2" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+              <geom name="fr_wheel2_col" class="collision" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+              <geom name="fr_wheel2_vis" class="visual" pos="0 0 0" quat="0.707107 0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_right_vis_mesh"/>
             </body>
           </body>
         </body>
-        <body name="fl_thigh" pos="0.027 0.15 0">
-          <joint name="fl_hip" axis="0 1 0" armature="5.12" damping="2"/>
-          <geom name="fl_thigh_vis" class="visual" type="mesh" mesh="thigh_vis_mesh" pos="0 0.039448 0" quat="0 0 0.707107 0.707107" rgba="0.658824 0.596078 0.505882 1" mass="5.25"/>
+        <body name="fl_thigh" pos="0.366624 0.150114 0">
+          <joint name="fl_hip" pos="0 0 0" axis="0 1 0" armature="8.20561" damping="0" frictionloss="30"/>
+          <geom name="fl_thigh_col" class="collision" size="0.03 0.0904875" pos="0 0.03 -0.08" type="capsule"/>
+          <geom name="fl_thigh_vis" class="visual" quat="0 0 0.707107 0.707107" type="mesh" mass="5.25" mesh="thigh_vis_mesh"/>
           <body name="fl_shin" pos="0 0.057673 -0.180975">
-            <joint name="fl_knee" axis="0 1 0" armature="2.88" damping="2"/>
-            <geom name="fl_shin_vis" class="visual" type="mesh" mesh="shin_vis_mesh" rgba="0.658824 0.596078 0.505882 1" mass="5.76"/>
+            <joint name="fl_knee" pos="0 0 0" axis="0 1 0" armature="0.621887" damping="0" frictionloss="14"/>
+            <geom name="fl_shin_col" class="collision" size="0.03 0.108" pos="0 0.03 0" quat="0.707107 0 0.707107 0" type="capsule"/>
+            <geom name="fl_shin_vis" class="visual" type="mesh" mass="5.76" mesh="shin_vis_mesh"/>
             <body name="fl_wheel1" pos="0.1137 0.0471 0">
-              <joint name="fl_axle1" axis="0 1 0" armature="0.18" damping="2"/>
-              <geom name="fl_wheel1_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" solref="-80800 -112"/>
-              <geom name="fl_wheel1_vis" class="visual" type="mesh" mesh="wheel_vis_mesh" quat="0.707107 -0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
+              <joint name="fl_axle1" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+              <geom name="fl_wheel1_col" class="collision" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+              <geom name="fl_wheel1_vis" class="visual" pos="0 0 0" quat="0.707107 -0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_vis_mesh"/>
             </body>
             <body name="fl_wheel2" pos="-0.1137 0.0471 0">
-              <joint name="fl_axle2" axis="0 1 0" armature="0.18" damping="2"/>
-              <geom name="fl_wheel2_col" class="collision" type="ellipsoid" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" solref="-80800 -112"/>
-              <geom name="fl_wheel2_vis" class="visual" type="mesh" mesh="wheel_vis_mesh" quat="0.707107 -0.707107 0 0" material="wheel" rgba="1 1 1 1" mass="1.59"/>
+              <joint name="fl_axle2" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+              <geom name="fl_wheel2_col" class="collision" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+              <geom name="fl_wheel2_vis" class="visual" pos="0 0 0" quat="0.707107 -0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_vis_mesh"/>
             </body>
+          </body>
+        </body>
+      </body>
+      <body name="br_thigh" pos="-0.00167 -0.150114 -0.000127">
+        <joint name="br_hip" pos="0 0 0" axis="0 1 0" armature="8.20561" damping="0" frictionloss="30"/>
+        <geom name="br_thigh_col" class="collision" size="0.03 0.0904875" pos="0 -0.03 -0.08" type="capsule"/>
+        <geom name="br_thigh_vis" class="visual" quat="0 0 0.707107 -0.707107" type="mesh" mass="5.25" mesh="thigh_right_vis_mesh"/>
+        <body name="br_shin" pos="0 -0.057673 -0.180975">
+          <joint name="br_knee" pos="0 0 0" axis="0 1 0" armature="0.621887" damping="0" frictionloss="14"/>
+          <geom name="br_shin_col" class="collision" size="0.03 0.108" pos="0 -0.03 0" quat="0.707107 0 0.707107 0" type="capsule"/>
+          <geom name="br_shin_vis" class="visual" type="mesh" mass="5.76" mesh="shin_right_vis_mesh"/>
+          <body name="br_wheel1" pos="0.1137 -0.0471 0">
+            <joint name="br_axle1" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+            <geom name="br_wheel1_col" class="collision" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+            <geom name="br_wheel1_vis" class="visual" pos="0 0 0" quat="0.707107 0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_right_vis_mesh"/>
+          </body>
+          <body name="br_wheel2" pos="-0.1137 -0.0471 0">
+            <joint name="br_axle2" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+            <geom name="br_wheel2_col" class="collision" size="0.11 0.11 0.05" pos="0 -0.04 0" quat="0.707107 -0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+            <geom name="br_wheel2_vis" class="visual" pos="0 0 0" quat="0.707107 0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_right_vis_mesh"/>
+          </body>
+        </body>
+      </body>
+      <body name="bl_thigh" pos="-0.00167 0.150114 -0.000127">
+        <joint name="bl_hip" pos="0 0 0" axis="0 1 0" armature="8.20561" damping="0" frictionloss="30"/>
+        <geom name="bl_thigh_col" class="collision" size="0.03 0.0904875" pos="0 0.03 -0.08" type="capsule"/>
+        <geom name="bl_thigh_vis" class="visual" quat="0 0 0.707107 0.707107" type="mesh" mass="5.25" mesh="thigh_vis_mesh"/>
+        <body name="bl_shin" pos="0 0.057673 -0.180975">
+          <joint name="bl_knee" pos="0 0 0" axis="0 1 0" armature="0.621887" damping="0" frictionloss="14"/>
+          <geom name="bl_shin_col" class="collision" size="0.03 0.108" pos="0 0.03 0" quat="0.707107 0 0.707107 0" type="capsule"/>
+          <geom name="bl_shin_vis" class="visual" type="mesh" mass="5.76" mesh="shin_vis_mesh"/>
+          <body name="bl_wheel1" pos="0.1137 0.0471 0">
+            <joint name="bl_axle1" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+            <geom name="bl_wheel1_col" class="collision" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+            <geom name="bl_wheel1_vis" class="visual" pos="0 0 0" quat="0.707107 -0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_vis_mesh"/>
+          </body>
+          <body name="bl_wheel2" pos="-0.1137 0.0471 0">
+            <joint name="bl_axle2" pos="0 0 0" axis="0 1 0" armature="0.0081162" damping="0" frictionloss="1"/>
+            <geom name="bl_wheel2_col" class="collision" size="0.11 0.11 0.05" pos="0 0.04 0" quat="0.707107 0.707107 0 0" type="ellipsoid" solref="-80800 -112"/>
+            <geom name="bl_wheel2_vis" class="visual" pos="0 0 0" quat="0.707107 -0.707107 0 0" type="mesh" mass="1.59" material="wheel" rgba="1 1 1 1" mesh="wheel_vis_mesh"/>
           </body>
         </body>
       </body>
     </body>
   </worldbody>
+
 </mujoco>

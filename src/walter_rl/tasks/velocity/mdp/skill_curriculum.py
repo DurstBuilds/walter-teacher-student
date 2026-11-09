@@ -34,9 +34,8 @@ _CLIMB_NAMES = (_STAIRS, _STAIRS_INV, _CUBES)
 _TILE_HALF_M = 4.0
 _STAIR_RISER_R_M = 3.0
 _PIT_WALL_R_M = 1.5
-# Root origin to the front face. The back torso is the root; the long
-# segment hangs forward of the waist.
-_TORSO_HALF_X_M = 0.5554
+# Root origin to the front face of the long segment.
+_TORSO_HALF_X_M = 0.164942 + 0.46
 _APPROACH_M = 0.75
 _YAW_NOISE_RAD = 0.15
 _LATERAL_NOISE_M = 0.15

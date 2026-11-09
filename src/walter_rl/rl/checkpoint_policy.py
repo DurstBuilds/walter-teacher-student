@@ -11,12 +11,17 @@ from walter_rl.rl.ppo import STATE_MACHINE_ACTOR_HIDDEN, STATE_MACHINE_CRITIC_HI
 from walter_rl.rl.state_machine_env import _MAX_TANK_HIP_DEG
 from walter_rl.rl.teacher_env import POLICY_ACTION_DIM
 
+_PLANT_ACTION_DIM = 16
+_HIP_ACTION_DIM = 4
+_KNEE_ACTION_DIM = 4
+
 
 class CheckpointPolicy:
-  """Viewer policy that runs a trained actor on the actor observation group.
+  """Viewer policy that runs a trained actor on the env's observation groups.
 
-  ``actor_hidden`` and ``critic_hidden`` are the widths a checkpoint from
-  ``state_machine_ppo_runner_cfg`` was trained with.
+  State-machine and 17-D teacher checkpoints read ``actor``. The privileged
+  teacher reads ``proprio`` and ``privileged``. ``actor_hidden`` and
+  ``critic_hidden`` are the widths a state-machine checkpoint was trained with.
   """
 
   actor_hidden = STATE_MACHINE_ACTOR_HIDDEN
@@ -38,6 +43,8 @@ class CheckpointPolicy:
     action = _policy_action(self._env)
     if action is not None and action.shape[-1] == POLICY_ACTION_DIM:
       return _teacher_control_errors(self._env, env_idx, action)
+    if action is not None and action.shape[-1] == _PLANT_ACTION_DIM:
+      return _plant_control_errors(env_idx, action)
     return (
       ("tumble decision", _tumble_decision(self._env, env_idx), 1.0),
       ("tank hip (deg)", _tank_hip_deg(self._env, env_idx), _MAX_TANK_HIP_DEG),
@@ -81,19 +88,48 @@ def _teacher_control_errors(
   )
 
 
+def _plant_control_errors(
+  env_idx: int,
+  action: torch.Tensor,
+) -> tuple[tuple[str, float, float], ...]:
+  """Mean hip target, mean knee increment, and mean wheel command.
+
+  The 16-D plant action is hips, then knees, then wheels.
+  """
+  hip_end = _HIP_ACTION_DIM
+  knee_end = hip_end + _KNEE_ACTION_DIM
+  row = action[env_idx]
+  return (
+    ("mean hip", float(row[:hip_end].mean().detach().cpu()), 1.0),
+    ("mean knee increment", float(row[hip_end:knee_end].mean().detach().cpu()), 1.0),
+    ("mean wheel", float(row[knee_end:].mean().detach().cpu()), 1.0),
+  )
+
+
 def _policy_action(env: ManagerBasedRlEnv | None) -> torch.Tensor | None:
-  """Stored policy action, or None when this env does not keep one."""
+  """Stored policy action, or the plant action when the env has no policy buffer."""
   if env is None:
     return None
   action = getattr(env.unwrapped, "policy_action", None)
-  if not isinstance(action, torch.Tensor):
-    return None
-  return action
+  if isinstance(action, torch.Tensor):
+    return action
+  manager = getattr(env.unwrapped, "action_manager", None)
+  plant = getattr(manager, "action", None)
+  if isinstance(plant, torch.Tensor):
+    return plant
+  return None
 
 
 def _as_tensordict(obs: dict | TensorDict) -> TensorDict:
-  """Wrap a plain observation dict. The actor reads the ``actor`` group."""
+  """Wrap a plain observation dict. Group names stay as the env named them."""
   if isinstance(obs, TensorDict):
     return obs
-  actor = obs["actor"]
-  return TensorDict(obs, batch_size=[actor.shape[0]])
+  return TensorDict(obs, batch_size=_observation_batch(obs))
+
+
+def _observation_batch(obs: dict) -> list[int]:
+  """Leading dimension shared by the observation tensors."""
+  for value in obs.values():
+    if isinstance(value, torch.Tensor) and value.ndim >= 1:
+      return [int(value.shape[0])]
+  raise KeyError("The observation dict has no batched tensor.")

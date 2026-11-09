@@ -118,6 +118,74 @@ class ControlErrorPanel:
     self._bars.cleanup()
 
 
+@dataclass(frozen=True)
+class ActionChannel:
+  """One column of an action term and the label drawn beside its bar."""
+
+  label: str
+  term: Any
+  index: int
+
+
+_ACTION_UNIT = {
+  "JointPositionAction": "rad",
+  "RelativeJointPositionAction": "rad",
+  "JointVelocityAction": "rad/s",
+  "LockableWheelVelocityAction": "rad/s",
+}
+_ACTION_KIND = {
+  "JointPositionAction": "position",
+  "RelativeJointPositionAction": "position step",
+  "JointVelocityAction": "velocity",
+  "LockableWheelVelocityAction": "velocity",
+}
+
+
+def action_groups(
+  env: Any,
+  joint_label: Callable[[str], str] | None = None,
+) -> list[tuple[str, list[ActionChannel]]]:
+  """Group the policy action by term, in action-manager order."""
+  manager = getattr(env, "action_manager", None)
+  terms = getattr(manager, "active_terms", None)
+  if not terms:
+    return []
+  groups: list[tuple[str, list[ActionChannel]]] = []
+  for name in terms:
+    term = manager.get_term(name)
+    channels = _term_channels(term, joint_label)
+    if channels:
+      groups.append((_action_folder(name, term), channels))
+  return groups
+
+
+class ActionSidebar:
+  """One signed-bar folder per action term, scaled into physical units."""
+
+  def __init__(
+    self,
+    server: viser.ViserServer,
+    groups: list[tuple[str, list[ActionChannel]]],
+  ) -> None:
+    """Add a folder of bars for each action term."""
+    self._panels: list[tuple[list[ActionChannel], SignedBarPanel]] = []
+    for title, channels in groups:
+      with server.gui.add_folder(title):
+        labels = [channel.label for channel in channels]
+        self._panels.append((channels, SignedBarPanel(server, labels)))
+
+  def update(self, env_idx: int) -> None:
+    """Redraw every action folder for the selected environment."""
+    for channels, panel in self._panels:
+      values, limits = _sample_actions(channels, env_idx)
+      panel.update(values, limits)
+
+  def cleanup(self) -> None:
+    """Remove the action bar folders from the GUI."""
+    for _channels, panel in self._panels:
+      panel.cleanup()
+
+
 class MotorSidebar:
   """Torque and speed sections for the motors on one scene."""
 
@@ -145,6 +213,64 @@ class MotorSidebar:
     """Remove both bar panels from the GUI."""
     self._torque.cleanup()
     self._speed.cleanup()
+
+
+def _term_channels(
+  term: Any,
+  joint_label: Callable[[str], str] | None,
+) -> list[ActionChannel]:
+  names = list(getattr(term, "target_names", []) or [])
+  channels: list[ActionChannel] = []
+  for index in range(int(term.action_dim)):
+    raw_name = names[index] if index < len(names) else str(index)
+    label = joint_label(raw_name) if joint_label is not None else raw_name
+    channels.append(ActionChannel(label, term, index))
+  return channels
+
+
+def _action_folder(name: str, term: Any) -> str:
+  class_name = type(term).__name__
+  joint = name.split("_", 1)[0]
+  kind = _ACTION_KIND.get(class_name, "command")
+  title = f"{joint} {kind}".capitalize()
+  unit = _ACTION_UNIT.get(class_name)
+  if unit is None:
+    return title
+  return f"{title} ({unit})"
+
+
+def _sample_actions(
+  channels: list[ActionChannel],
+  env_idx: int,
+) -> tuple[np.ndarray, np.ndarray]:
+  count = len(channels)
+  values = np.zeros(count, dtype=np.float64)
+  limits = np.ones(count, dtype=np.float64)
+  for index, channel in enumerate(channels):
+    values[index], limits[index] = _scaled_command(
+      channel.term, env_idx, channel.index
+    )
+  return values, limits
+
+
+def _scaled_command(term: Any, env_idx: int, index: int) -> tuple[float, float]:
+  """Physical command and the full-scale bar for one action column.
+
+  The bar fills when the raw policy output reaches ±1. The printed number
+  is that output times the term scale, in radians or rad/s.
+  """
+  raw = float(term.raw_action[env_idx, index].detach().cpu())
+  scale = _scale_at(term, env_idx, index)
+  if not math.isfinite(scale) or scale == 0.0:
+    return raw, 1.0
+  return raw * scale, abs(scale)
+
+
+def _scale_at(term: Any, env_idx: int, index: int) -> float:
+  scale = term.scale
+  if hasattr(scale, "detach"):
+    return float(scale[env_idx, index].detach().cpu())
+  return float(scale)
 
 
 def _is_joint_actuator(actuator: Any) -> bool:

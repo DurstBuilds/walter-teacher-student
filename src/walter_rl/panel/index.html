@@ -80,6 +80,49 @@
 
     .panel { margin-top: 1.25rem; }
 
+    .train-block + .train-block {
+      margin-top: 1.75rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--line);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .train-block h2 {
+      margin: 0;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+    }
+
+    .section-copy {
+      margin: 0.35rem 0 0;
+    }
+
+    .badge {
+      padding: 0.15rem 0.55rem;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+
+    fieldset {
+      margin: 0;
+      padding: 0;
+      border: 0;
+      min-inline-size: 0;
+    }
+
+    fieldset:disabled {
+      opacity: 0.55;
+    }
+
     .field {
       display: grid;
       gap: 0.35rem;
@@ -311,7 +354,7 @@
 <body>
   <main>
     <h1>WaLTER</h1>
-    <p class="lede">Play a policy, or train one.</p>
+    <p class="lede">Play a policy, or train the teacher. Student training comes later.</p>
     <div class="tabs" id="tabs" role="tablist" aria-label="Mode">
       <button id="tab-play" type="button" role="tab" aria-selected="true" aria-controls="play-panel">Play</button>
       <button id="tab-train" type="button" role="tab" aria-selected="false" aria-controls="train-panel">Train</button>
@@ -376,47 +419,35 @@
     </section>
 
     <section class="panel" id="train-panel" role="tabpanel" aria-labelledby="tab-train" hidden>
+      <section class="train-block" id="teacher-block" aria-labelledby="teacher-heading">
+        <div class="section-head">
+          <h2 id="teacher-heading">Teacher policy</h2>
+        </div>
+        <p class="section-copy hint">Privileged PPO on the teacher terrain grid. The scene switch does not apply.</p>
+
       <div class="field">
         <span class="group-label" id="mode-label">Start from</span>
         <div class="choices" role="radiogroup" aria-labelledby="mode-label">
           <label class="choice">
             <input type="radio" name="train-mode" value="new" checked>
             <span class="choice-title">New run</span>
-            <span class="choice-detail">Start from scratch.</span>
+            <span class="choice-detail">Start the teacher from scratch.</span>
           </label>
           <label class="choice">
             <input type="radio" name="train-mode" value="resume">
             <span class="choice-title">Continue from checkpoint</span>
-            <span class="choice-detail">Load the weights and keep training.</span>
+            <span class="choice-detail">Load a privileged teacher checkpoint and keep training.</span>
           </label>
         </div>
       </div>
 
       <div class="field" id="train-checkpoint-field" hidden>
         <div class="field-head">
-          <label for="train-checkpoint">Checkpoint</label>
+          <label for="train-checkpoint">Teacher checkpoint</label>
           <button type="button" class="text" data-action="refresh">Refresh</button>
         </div>
         <select id="train-checkpoint"></select>
-        <p class="hint">Newest training run first.</p>
-      </div>
-
-      <div class="field">
-        <label class="switch" for="teacher">
-          <input id="teacher" type="checkbox" aria-describedby="teacher-hint">
-          <span>Match the PD teacher</span>
-        </label>
-        <p class="hint" id="teacher-hint">The student is rewarded for matching the full-body PD action.</p>
-        <div id="teacher-only-field" hidden>
-          <button type="button" class="toggle" id="teacher-only" aria-pressed="false" aria-describedby="teacher-only-hint">Reward only Teacher Tracking</button>
-          <p class="hint" id="teacher-only-hint">Sets every other reward weight to 0.</p>
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="train-scene">Scene</label>
-        <select id="train-scene" aria-describedby="train-scene-hint"></select>
-        <p class="hint" id="train-scene-hint"></p>
+        <p class="hint">Privileged teacher runs only. Newest first.</p>
       </div>
 
       <div class="field">
@@ -453,7 +484,7 @@
       <div class="field">
         <label for="train-iterations">Updates</label>
         <input id="train-iterations" type="number" min="1" max="100000" value="1000" inputmode="numeric" aria-describedby="iteration-hint">
-        <p class="hint" id="iteration-hint">5000 is a full flat run. 1000 is a shorter one.</p>
+        <p class="hint" id="iteration-hint">5000 is a full teacher run. 1000 is a shorter one.</p>
       </div>
 
       <details>
@@ -464,6 +495,22 @@
           <p class="hint">Automatic uses the GPU when one is available.</p>
         </div>
       </details>
+      </section>
+
+      <section class="train-block" id="student-block" aria-labelledby="student-heading">
+        <div class="section-head">
+          <h2 id="student-heading">Student policy</h2>
+          <span class="badge">Not yet</span>
+        </div>
+        <p class="section-copy hint">Train a student from a selected teacher checkpoint. This is not implemented yet.</p>
+        <fieldset disabled>
+          <div class="field">
+            <label for="student-teacher">Teacher policy</label>
+            <select id="student-teacher"></select>
+            <p class="hint">The student will train against this privileged teacher checkpoint.</p>
+          </div>
+        </fieldset>
+      </section>
     </section>
 
     <p class="summary" id="launch-summary">Loading…</p>
@@ -500,7 +547,6 @@
     $("tab-train").addEventListener("click", () => showMode("train"));
     $("start").addEventListener("click", startJob);
     $("stop").addEventListener("click", stopJob);
-    $("teacher-only").addEventListener("click", toggleTeacherOnly);
 
     init();
 
@@ -523,7 +569,6 @@
 
     function applyCatalog(catalog) {
       fillSelect($("play-scene"), catalog.scenes, catalog.defaults.scene);
-      fillSelect($("train-scene"), catalog.scenes, catalog.defaults.scene);
       fillSelect($("play-payload"), catalog.payloads, "");
       fillSelect($("play-viewer"), catalog.viewers, catalog.defaults.viewer);
       fillSelect($("train-device"), catalog.devices, catalog.defaults.device);
@@ -549,31 +594,48 @@
     }
 
     function fillCheckpoints() {
-      for (const select of [$("play-checkpoint"), $("train-checkpoint")]) {
-        const previous = select.value;
-        select.replaceChildren();
-        if (runs.length === 0) {
-          const empty = document.createElement("option");
-          empty.value = "";
-          empty.textContent = "No saved checkpoints";
-          select.append(empty);
-          continue;
-        }
-        for (const run of runs) {
-          const group = document.createElement("optgroup");
-          group.label = `${run.experiment} · ${run.run}`;
-          for (const checkpoint of run.checkpoints) {
-            const option = document.createElement("option");
-            option.value = checkpoint.path;
-            option.textContent = `Iteration ${checkpoint.iteration}`;
-            option.dataset.iteration = String(checkpoint.iteration);
-            group.append(option);
-          }
-          select.append(group);
-        }
-        const stillThere = [...select.options].some((option) => option.value === previous);
-        if (previous && stillThere) select.value = previous;
+      fillCheckpointSelect($("play-checkpoint"), runs, "No saved checkpoints", false);
+      const teacherRuns = runs.filter((run) => run.kind === "privileged_teacher");
+      fillCheckpointSelect($("train-checkpoint"), teacherRuns, "No teacher checkpoints", false);
+      fillCheckpointSelect($("student-teacher"), teacherRuns, "No teacher checkpoints", true);
+    }
+
+    function fillCheckpointSelect(select, listed, emptyLabel, labelRun) {
+      const previous = select.value;
+      select.replaceChildren();
+      if (listed.length === 0) {
+        const empty = document.createElement("option");
+        empty.value = "";
+        empty.textContent = emptyLabel;
+        select.append(empty);
+        return;
       }
+      for (const run of listed) {
+        const parent = labelRun ? select : checkpointGroup(select, run);
+        for (const checkpoint of run.checkpoints) {
+          const option = document.createElement("option");
+          option.value = checkpoint.path;
+          option.textContent = checkpointLabel(run, checkpoint, labelRun);
+          option.dataset.iteration = String(checkpoint.iteration);
+          parent.append(option);
+        }
+      }
+      const stillThere = [...select.options].some((option) => option.value === previous);
+      if (previous && stillThere) select.value = previous;
+    }
+
+    function checkpointGroup(select, run) {
+      const group = document.createElement("optgroup");
+      group.label = `${run.experiment} · ${run.run}`;
+      select.append(group);
+      return group;
+    }
+
+    function checkpointLabel(run, checkpoint, labelRun) {
+      if (labelRun) {
+        return `${run.experiment}, ${run.run}, iteration ${checkpoint.iteration}`;
+      }
+      return `Iteration ${checkpoint.iteration}`;
     }
 
     async function reloadCheckpoints() {
@@ -601,12 +663,10 @@
       $("play-payload-field").hidden = policy === "checkpoint";
       const continuing = selectedValue("train-mode") === "resume";
       $("train-checkpoint-field").hidden = !continuing;
-      $("teacher-only-field").hidden = !$("teacher").checked;
       $("iteration-hint").textContent = continuing
-        ? "These updates are added on top of the checkpoint."
-        : "5000 is a full flat run. 1000 is a shorter one.";
+        ? "These updates are added on top of the teacher checkpoint."
+        : "5000 is a full teacher run. 1000 is a shorter one.";
       setHint($("play-scene"), $("play-scene-hint"));
-      setHint($("train-scene"), $("train-scene-hint"));
       setHint($("play-payload"), $("play-payload-hint"));
     }
 
@@ -622,7 +682,7 @@
       $("viewer-note").hidden = !playing;
       $("tab-play").setAttribute("aria-selected", String(playing));
       $("tab-train").setAttribute("aria-selected", String(!playing));
-      $("start").textContent = playing ? "Play" : "Start training";
+      $("start").textContent = playing ? "Play" : "Start teacher training";
       renderSummary();
     }
 
@@ -654,21 +714,16 @@
     }
 
     function trainSummary() {
-      const scene = sceneName($("train-scene"));
       const robots = $("train-envs").value || "0";
       const updates = $("train-iterations").value || "0";
-      const teacher = $("teacher").checked;
       const device = devicePhrase();
       const ranges = ` Forward ${$("lin-vel-x-min").value} to ${$("lin-vel-x-max").value} m/s, yaw ${$("ang-vel-z-min").value} to ${$("ang-vel-z-max").value} rad/s.`;
-      const only = teacher && teacherOnly() ? " Only the teacher-tracking reward is on." : "";
       if (selectedValue("train-mode") === "resume") {
         const iteration = selectedIteration("train-checkpoint");
-        if (!iteration) return "Choose a checkpoint to continue.";
-        const who = teacher ? "the teacher" : "training";
-        return `Continue ${who} from iteration ${iteration} for ${updates} more updates on the ${scene} scene, using ${robots} robots${device}.${ranges}${only}`;
+        if (!iteration) return "Choose a teacher checkpoint to continue.";
+        return `Continue the teacher from iteration ${iteration} for ${updates} more updates, using ${robots} robots${device}.${ranges}`;
       }
-      const who = teacher ? "teacher run" : "run";
-      return `Start a new ${who} on the ${scene} scene for ${updates} updates, using ${robots} robots${device}.${ranges}${only}`;
+      return `Start a new teacher run for ${updates} updates, using ${robots} robots${device}.${ranges}`;
     }
 
     function sceneName(select) {
@@ -691,16 +746,6 @@
         && wholeNumber($("train-iterations").value, 100000)
         && rangeOk("lin-vel-x-min", "lin-vel-x-max")
         && rangeOk("ang-vel-z-min", "ang-vel-z-max");
-    }
-
-    function toggleTeacherOnly() {
-      const pressed = $("teacher-only").getAttribute("aria-pressed") !== "true";
-      $("teacher-only").setAttribute("aria-pressed", String(pressed));
-      renderSummary();
-    }
-
-    function teacherOnly() {
-      return $("teacher-only").getAttribute("aria-pressed") === "true";
     }
 
     function rangeOk(minId, maxId) {
@@ -732,14 +777,12 @@
       }
       const trainMode = selectedValue("train-mode");
       const body = {
+        role: "teacher",
         mode: trainMode,
-        teacher: $("teacher").checked,
-        teacher_only_reward: $("teacher").checked && teacherOnly(),
         lin_vel_x_min: Number($("lin-vel-x-min").value),
         lin_vel_x_max: Number($("lin-vel-x-max").value),
         ang_vel_z_min: Number($("ang-vel-z-min").value),
         ang_vel_z_max: Number($("ang-vel-z-max").value),
-        task: $("train-scene").value,
         num_envs: Number($("train-envs").value),
         max_iterations: Number($("train-iterations").value),
         device: $("train-device").value,

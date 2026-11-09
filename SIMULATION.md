@@ -252,7 +252,7 @@ _DC_MOTORS = (
 )
 ```
 
-Hips use an AK70-10, knees an AK80-64, wheels an AK10-9. The gear ratios (`33`, `1.6`, and `1.0`) scale the datasheet torque–speed curve out to the joint. Wheel stiffness is `0` and the damping entry is `WHEEL_VELOCITY_GAIN`, so the same PD law is a velocity servo: torque is `gain * (velocity_target - velocity)`. Datasheets and the curve fit are in [`motor_models/README.md`](src/walter_rl/assets/motor_models/README.md).
+Hips use an AK70-10, knees an AK80-64, wheels an AK10-9. The gear ratios (`33`, `1.64`, and `1.0`) scale the datasheet torque–speed curve out to the joint. Wheel stiffness is `0` and the damping entry is `WHEEL_VELOCITY_GAIN`, so the same PD law is a velocity servo: torque is `gain * (velocity_target - velocity)`. Datasheets and the curve fit are in [`motor_models/README.md`](src/walter_rl/assets/motor_models/README.md).
 
 The PD sum itself is shared by the ideal actuator and the DC motor:
 

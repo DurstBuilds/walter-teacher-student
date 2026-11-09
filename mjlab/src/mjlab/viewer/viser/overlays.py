@@ -16,8 +16,10 @@ import viser
 from mjlab.sensor import CameraSensor
 from mjlab.viewer.viser.camera_viewer import ViserCameraViewer
 from mjlab.viewer.viser.motor_bars import (
+  ActionSidebar,
   ControlErrorPanel,
   MotorSidebar,
+  action_groups,
   list_joint_motors,
 )
 from mjlab.viewer.viser.reward_bar_panel import RewardBarPanel
@@ -58,6 +60,7 @@ class ViserTermOverlays:
   reward_bar_panel: RewardBarPanel | None = None
   metrics_plotter: ViserTermPlotter | None = None
   motor_sidebar: MotorSidebar | None = None
+  action_sidebar: ActionSidebar | None = None
   control_errors: ControlErrorPanel | None = None
 
   def setup_tabs(self, tabs: Any) -> None:
@@ -97,16 +100,21 @@ class ViserTermOverlays:
     self._setup_motor_tab(tabs)
 
   def _setup_motor_tab(self, tabs: Any) -> None:
-    """Add torque, speed, and control-error readouts when the scene has them."""
+    """Add torque, speed, action, and control-error readouts."""
     sim_scene = getattr(self.env.unwrapped, "scene", None)
     motors = []
     if sim_scene is not None and hasattr(sim_scene, "entities"):
       motors = list_joint_motors(sim_scene, joint_label=self.motor_joint_label)
-    if not motors and not _has_control_errors(self._policy()):
+    actions = action_groups(
+      self.env.unwrapped, joint_label=self.motor_joint_label
+    )
+    if not motors and not actions and not _has_control_errors(self._policy()):
       return
     with tabs.add_tab("Motors", icon=viser.Icon.ENGINE):
       if motors:
         self.motor_sidebar = MotorSidebar(self.server, sim_scene, motors)
+      if actions:
+        self.action_sidebar = ActionSidebar(self.server, actions)
       self._setup_control_errors()
 
   def _policy(self) -> Any:
@@ -158,6 +166,8 @@ class ViserTermOverlays:
 
     if self.motor_sidebar is not None:
       self.motor_sidebar.update(self.scene.env_idx)
+    if self.action_sidebar is not None:
+      self.action_sidebar.update(self.scene.env_idx)
     self._update_control_errors()
 
   def clear_histories(self) -> None:
@@ -174,6 +184,8 @@ class ViserTermOverlays:
       self.metrics_plotter.cleanup()
     if self.motor_sidebar:
       self.motor_sidebar.cleanup()
+    if self.action_sidebar:
+      self.action_sidebar.cleanup()
     if self.control_errors:
       self.control_errors.cleanup()
 

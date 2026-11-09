@@ -15,6 +15,12 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
 
 _RUN_FORMAT = "%Y-%m-%d_%H-%M-%S"
 _MODEL_NAME = re.compile(r"^model_(\d+)\.pt$")
+_EXPERIMENTS = (
+  ("walter_fs_privileged_teacher", "privileged_teacher", "Privileged teacher"),
+  ("walter_fs_state_machine", "state_machine", "State machine"),
+  ("walter_fs_velocity", "velocity", "Velocity"),
+  ("walter_fs_teacher", "teacher", "Teacher"),
+)
 _PAYLOAD_DETAILS = {
   "rider": "75 kg seated human on the torso.",
 }
@@ -43,6 +49,16 @@ def _scenes() -> list[dict]:
       "detail": "A short rough grid with taller stairs.",
     },
     {"id": "stairs", "label": "Stairs", "detail": "Stair climbs."},
+    {
+      "id": "teacher",
+      "label": "Teacher",
+      "detail": "Speed-bump grid the privileged teacher trains on.",
+    },
+    {
+      "id": "course",
+      "label": "Course",
+      "detail": "Flat, waves, one box bump, then stairs up and down.",
+    },
   ]
 
 
@@ -134,8 +150,10 @@ def _collect_run(root: Path, path: Path) -> tuple[str, dict] | None:
   if not checkpoints:
     return None
   run_label, sort_key = _run_label(path)
+  kind, experiment = _experiment(path.parent.name)
   return sort_key, {
-    "experiment": _experiment_label(path.parent.name),
+    "kind": kind,
+    "experiment": experiment,
     "run": run_label,
     "checkpoints": checkpoints,
   }
@@ -156,18 +174,17 @@ def _checkpoints(root: Path, run_dir: Path) -> list[dict]:
   ]
 
 
-def _experiment_label(folder: str) -> str:
-  """Turn a log folder name into a short run title."""
-  for prefix, title in (
-    ("walter_fs_state_machine", "State machine"),
-    ("walter_fs_velocity", "Velocity"),
-    ("walter_fs_teacher", "Teacher"),
-  ):
+def _experiment(folder: str) -> tuple[str, str]:
+  """Return a run kind and a short title for one log folder."""
+  for prefix, kind, title in _EXPERIMENTS:
     if folder == prefix:
-      return f"{title}, flat"
-    if folder.startswith(f"{prefix}_"):
-      return f"{title}, {folder.removeprefix(f'{prefix}_')}"
-  return folder
+      if kind == "privileged_teacher":
+        return kind, title
+      return kind, f"{title}, flat"
+    suffix = f"{prefix}_"
+    if folder.startswith(suffix):
+      return kind, f"{title}, {folder.removeprefix(suffix)}"
+  return "other", folder
 
 
 def _run_label(path: Path) -> tuple[str, str]:

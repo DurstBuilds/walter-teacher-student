@@ -62,6 +62,23 @@ def finite_height_scan(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor
   return torch.nan_to_num(heights, nan=0.0, posinf=1.0, neginf=0.0)
 
 
+def clipped_height_scan(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  clip_m: float = 1.0,
+) -> torch.Tensor:
+  """Height of each ray in meters, clipped to about ±``clip_m``.
+
+  ``height_scan`` reports the sensor frame's clearance above the hit. A
+  missed ray would otherwise come back as the full ray length and dominate
+  the privileged vector, so those samples are clipped with the rest.
+  """
+  heights = height_scan(env, sensor_name=sensor_name)
+  limit = abs(float(clip_m))
+  finite = torch.nan_to_num(heights, nan=0.0, posinf=limit, neginf=-limit)
+  return finite.clamp(-limit, limit)
+
+
 def non_finite_root(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -193,9 +210,12 @@ def _rated_torque_scale(
 
 
 def _rated_torque_for_actuator(name: str) -> float:
-  """Datasheet rated torque for a hip, knee, or wheel actuator name."""
+  """Datasheet rated torque for a hip, knee, or wheel actuator name.
+
+  Wheel motors are named after the axle joint (``fr_axle1``), not ``wheel``.
+  """
   lowered = name.lower()
-  if "wheel" in lowered:
+  if "wheel" in lowered or "axle" in lowered:
     return _WHEEL_RATED_TORQUE_NM
   if "knee" in lowered or "shin" in lowered:
     return _KNEE_RATED_TORQUE_NM
@@ -284,3 +304,426 @@ def tumble_applied(env: ManagerBasedRlEnv) -> torch.Tensor:
   if not isinstance(applied, torch.Tensor):
     return torch.zeros(env.num_envs, 1, device=env.device)
   return applied.to(dtype=torch.float32).reshape(env.num_envs, 1)
+
+
+# Sliding coefficient on the wheel collision geoms. Matches
+# walter_constants._WHEEL_FRICTION[0]; axes 1 and 2 are torsional and rolling.
+_NOMINAL_WHEEL_SLIDING_FRICTION = 1.0
+# env_cfgs._ROBOT_MASS_KG. Duplicated so observation terms do not import the
+# task config (that module imports this one).
+_NOMINAL_ROBOT_MASS_KG = 101.46
+_ROBOT_WEIGHT_N = _NOMINAL_ROBOT_MASS_KG * 9.81
+# Half-range of the velocity scene's base COM randomization, in meters.
+_COM_OFFSET_SCALE_M = 0.025
+_WHEEL_COUNT = 8
+_TORSO_BODY_NAME = "back_torso"
+_WHEEL_GEOM_NAMES = (
+  "fr_wheel1_col",
+  "fr_wheel2_col",
+  "fl_wheel1_col",
+  "fl_wheel2_col",
+  "br_wheel1_col",
+  "br_wheel2_col",
+  "bl_wheel1_col",
+  "bl_wheel2_col",
+)
+# Integrator installs one ContactSensor per wheel, primary = the geom above,
+# secondary = terrain, fields = ("found", "force").
+_WHEEL_GROUND_SENSOR_NAMES = tuple(f"wheel_ground_{index}" for index in range(_WHEEL_COUNT))
+_PHYSICS_COLUMNS = (
+  "friction",
+  "mass_scale",
+  "com_x",
+  "com_y",
+  "com_z",
+  "effort_scale",
+)
+
+
+def wheel_contact_flags(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """1 when a wheel touches the ground, else 0. Shape ``(num_envs, 8)``.
+
+  Column ``i`` is contact sensor ``wheel_ground_i``. The geom order is
+  ``fr_wheel1_col``, ``fr_wheel2_col``, ``fl_wheel1_col``, ``fl_wheel2_col``,
+  ``br_wheel1_col``, ``br_wheel2_col``, ``bl_wheel1_col``, ``bl_wheel2_col``.
+
+  Each sensor is a ``ContactSensor`` with fields ``found`` and ``force``.
+  ``found > 0`` means that wheel is in contact. When any of the eight
+  sensors is missing, the flags come from MuJoCo contacts instead: a wheel
+  counts when the other geom is not part of the robot, so wheel-to-wheel
+  hits are left out.
+  """
+  flags, _forces = _wheel_ground(env, asset_cfg)
+  return flags
+
+
+def wheel_contact_force(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Normal force of each wheel divided by the documented robot weight.
+
+  Shape is ``(num_envs, 8)``, same wheel order as ``wheel_contact_flags``.
+  The denominator is ``101.46 * 9.81`` newtons (``_ROBOT_MASS_KG`` times
+  gravity), so a mass change does not rescale this channel.
+
+  In the contact frame, ``force[..., 0]`` is the normal and its absolute
+  value is used. ``reduce="netforce"`` or ``global_frame=True`` stores the
+  wrench in the world frame; the ground reaction is then the upward ``+z``
+  component. The contact fallback uses the absolute constraint force at
+  ``contact.efc_address[:, 0]``.
+  """
+  _flags, forces = _wheel_ground(env, asset_cfg)
+  return forces
+
+
+def wheel_ground_contact(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Eight contact flags followed by eight weight-normalized normal forces.
+
+  Shape is ``(num_envs, 16)``. See ``wheel_contact_flags`` for the sensor
+  names ``wheel_ground_0`` through ``wheel_ground_7`` and the geom order.
+  """
+  flags, forces = _wheel_ground(env, asset_cfg)
+  return torch.cat((flags, forces), dim=-1)
+
+
+def physics_parameters(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Privileged physics vector, shape ``(num_envs, 6)``.
+
+  Columns, in order: friction, mass_scale, com_x, com_y, com_z, effort_scale.
+
+  ``friction`` is the mean sliding friction of the eight wheel collision
+  geoms divided by 1.0, the MJCF sliding coefficient. ``mass_scale`` is the
+  live ``back_torso`` mass in kilograms divided by 101.46
+  (``env_cfgs._ROBOT_MASS_KG``). At the compiled model that is the torso
+  link's share of the robot, not 1; a later scale on that body multiplies
+  the channel. ``com_*`` is ``back_torso``'s center-of-mass offset from the
+  compiled ``body_ipos``, in meters, divided by 0.025. ``effort_scale`` is
+  0 until a reset event stores it.
+
+  Friction, mass, and the COM offset are read from the live model on every
+  call, so reset-mode domain randomization shows up without a further edit.
+  Effort is read from ``env.physics_param_raw`` when that is a
+  ``(num_envs,)`` tensor or column 5 of a ``(num_envs, 6)`` tensor, then
+  from ``env.extras["physics_param_raw"]`` or ``env.extras["effort_scale"]``.
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  com = _com_offset(env, asset)
+  effort = _effort_scale(env)
+  stacked = torch.stack(
+    (
+      _wheel_sliding_friction(env, asset),
+      _torso_mass_scale(env, asset),
+      com[:, 0],
+      com[:, 1],
+      com[:, 2],
+      effort,
+    ),
+    dim=-1,
+  )
+  return torch.nan_to_num(stacked, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _wheel_ground(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Flags and weight-normalized normals, each ``(num_envs, 8)``."""
+  sensors = _installed_wheel_sensors(env)
+  if sensors is not None:
+    return _wheel_ground_from_sensors(sensors)
+  asset: Entity = env.scene[asset_cfg.name]
+  return _wheel_ground_from_contacts(env, asset)
+
+
+def _installed_wheel_sensors(env: ManagerBasedRlEnv) -> list | None:
+  """The eight ``wheel_ground_*`` sensors, or None when one is absent."""
+  sensors = env.scene.sensors
+  found = []
+  for name in _WHEEL_GROUND_SENSOR_NAMES:
+    sensor = sensors.get(name) if hasattr(sensors, "get") else None
+    if sensor is None:
+      return None
+    found.append(sensor)
+  return found
+
+
+def _wheel_ground_from_sensors(
+  sensors: list,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Stack one flag and one normal load per installed wheel sensor."""
+  flags = []
+  normals = []
+  for sensor in sensors:
+    flag, normal = _sensor_flag_and_normal(sensor)
+    flags.append(flag)
+    normals.append(normal)
+  flag_row = torch.stack(flags, dim=-1)
+  force_row = torch.stack(normals, dim=-1) / _ROBOT_WEIGHT_N
+  return _finite(flag_row), _finite(force_row)
+
+
+def _sensor_flag_and_normal(sensor: object) -> tuple[torch.Tensor, torch.Tensor]:
+  """Contact bit and summed normal force for one wheel sensor."""
+  data = sensor.data
+  found = data.found
+  force = data.force
+  if found is None or force is None:
+    name = getattr(getattr(sensor, "cfg", None), "name", sensor)
+    raise ValueError(
+      f"Contact sensor {name!r} must publish fields 'found' and 'force'."
+    )
+  if found.ndim == 1:
+    found = found.unsqueeze(-1)
+  if force.ndim == 2:
+    force = force.unsqueeze(1)
+  active = found > 0
+  normal = _contact_normal(sensor, force) * active.to(dtype=force.dtype)
+  flag = active.any(dim=-1).to(dtype=torch.float32)
+  return flag, normal.sum(dim=-1)
+
+
+def _contact_normal(sensor: object, force: torch.Tensor) -> torch.Tensor:
+  """Normal load from a contact-frame or world-frame force."""
+  cfg = getattr(sensor, "cfg", None)
+  reduce = getattr(cfg, "reduce", "maxforce")
+  global_frame = bool(getattr(cfg, "global_frame", False))
+  # netforce and global_frame are world-frame wrenches. The ground pushes up.
+  if reduce == "netforce" or global_frame:
+    return force[..., 2].clamp_min(0.0)
+  return force[..., 0].abs()
+
+
+def _wheel_ground_from_contacts(
+  env: ManagerBasedRlEnv,
+  asset: Entity,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Flags and normals from ``data.contact`` when sensors are not installed."""
+  data = env.sim.data
+  nacon = _contact_count(data)
+  zeros = torch.zeros(env.num_envs, _WHEEL_COUNT, device=env.device)
+  if nacon <= 0:
+    return zeros, zeros.clone()
+  geom = data.contact.geom[:nacon].to(device=env.device).long()
+  worlds = data.contact.worldid[:nacon].to(device=env.device).long()
+  normal = _constraint_normal(data, nacon, worlds, env.device)
+  flags, forces = _scatter_wheel_contacts(env, asset, geom, worlds, normal)
+  return _finite(flags), _finite(forces / _ROBOT_WEIGHT_N)
+
+
+def _contact_count(data: object) -> int:
+  """Number of live contacts in the shared MuJoCo contact buffer."""
+  count = data.nacon
+  if isinstance(count, torch.Tensor):
+    return int(count.reshape(-1)[0].item())
+  return int(count)
+
+
+def _constraint_normal(
+  data: object,
+  nacon: int,
+  worlds: torch.Tensor,
+  device: torch.device | str,
+) -> torch.Tensor:
+  """Absolute normal constraint force for each live contact."""
+  address = data.contact.efc_address
+  column = address[:nacon, 0] if address.ndim >= 2 else address[:nacon]
+  column = column.to(device=device).long()
+  worlds = worlds.to(device=device).long()
+  normal = torch.zeros(nacon, device=device, dtype=torch.float32)
+  force = data.efc.force
+  in_range = (
+    (column >= 0)
+    & (worlds >= 0)
+    & (worlds < force.shape[0])
+    & (column < force.shape[1])
+  )
+  if int(in_range.sum()) == 0:
+    return normal
+  picked = force[worlds[in_range], column[in_range]]
+  normal[in_range] = picked.abs().to(dtype=torch.float32)
+  return normal
+
+
+def _scatter_wheel_contacts(
+  env: ManagerBasedRlEnv,
+  asset: Entity,
+  geom: torch.Tensor,
+  worlds: torch.Tensor,
+  normal: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Add each wheel-ground contact into that wheel's flag and force column."""
+  wheel_ids = _wheel_geom_id_list(env, asset)
+  nonrobot = _nonrobot_geom_mask(env, asset)
+  g0 = geom[:, 0]
+  g1 = geom[:, 1]
+  limit = nonrobot.numel()
+  valid = (g0 >= 0) & (g1 >= 0) & (g0 < limit) & (g1 < limit)
+  valid = valid & (worlds >= 0) & (worlds < env.num_envs)
+  # Wheel-wheel pairs are both on the robot, so neither side is ground.
+  ground0 = valid & nonrobot[g0.clamp(0, limit - 1)]
+  ground1 = valid & nonrobot[g1.clamp(0, limit - 1)]
+  flags = torch.zeros(env.num_envs, _WHEEL_COUNT, device=env.device)
+  forces = torch.zeros(env.num_envs, _WHEEL_COUNT, device=env.device)
+  for index, wheel_id in enumerate(wheel_ids):
+    match = ((g0 == wheel_id) & ground1) | ((g1 == wheel_id) & ground0)
+    hit_worlds = worlds[match]
+    flags[hit_worlds, index] = 1.0
+    forces[:, index].index_add_(0, hit_worlds, normal[match])
+  return flags, forces
+
+
+def _wheel_sliding_friction(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
+  """Mean wheel sliding friction divided by the nominal value of 1."""
+  ids = _wheel_geom_ids(env, asset)
+  friction = _with_world(env.sim.model.geom_friction, env.num_envs)
+  sliding = friction[:, ids, 0].mean(dim=-1)
+  return sliding / _NOMINAL_WHEEL_SLIDING_FRICTION
+
+
+def _torso_mass_scale(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
+  """Live ``back_torso`` mass divided by the 101.46 kg robot mass."""
+  torso = _torso_body_id(env, asset)
+  mass = _with_world(env.sim.model.body_mass, env.num_envs)
+  return mass[:, torso] / _NOMINAL_ROBOT_MASS_KG
+
+
+def _com_offset(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
+  """``back_torso`` COM delta from the compiled pose, divided by 0.025 m."""
+  torso = _torso_body_id(env, asset)
+  ipos = _with_world(env.sim.model.body_ipos, env.num_envs)
+  live = ipos[:, torso, :]
+  default = _default_body_ipos(env, torso, live)
+  return (live - default) / _COM_OFFSET_SCALE_M
+
+
+def _effort_scale(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Stored motor effort scale, or zeros when domain randomization has not written it."""
+  for store in _effort_stores(env):
+    column = _effort_column(store, env.num_envs)
+    if column is not None:
+      return column.to(device=env.device, dtype=torch.float32).reshape(env.num_envs)
+  return torch.zeros(env.num_envs, device=env.device)
+
+
+def _effort_stores(env: ManagerBasedRlEnv):
+  """Attribute first, then the extras keys a reset event is expected to fill."""
+  raw = getattr(env, "physics_param_raw", None)
+  if raw is not None:
+    yield raw
+  extras = getattr(env, "extras", None)
+  if not isinstance(extras, dict):
+    return
+  for key in ("physics_param_raw", "effort_scale"):
+    value = extras.get(key)
+    if value is not None:
+      yield value
+
+
+def _effort_column(store: object, num_envs: int) -> torch.Tensor | None:
+  """Pull the effort channel out of a tensor or a dict that holds one."""
+  if isinstance(store, dict):
+    store = store.get("effort_scale")
+  if not isinstance(store, torch.Tensor):
+    return None
+  if store.ndim == 1 and store.shape[0] == num_envs:
+    return store
+  if store.ndim == 2 and store.shape[0] == num_envs and store.shape[1] == 1:
+    return store[:, 0]
+  if store.ndim == 2 and store.shape[0] == num_envs and store.shape[1] >= 6:
+    return store[:, _PHYSICS_COLUMNS.index("effort_scale")]
+  return None
+
+
+def _with_world(field: torch.Tensor, num_envs: int) -> torch.Tensor:
+  """Give a model field a world axis.
+
+  Unexpanded MuJoCo Warp fields keep a leading size of 1 and share one
+  value across environments. Domain randomization replaces that array with
+  a real per-environment copy. Both shapes are read here so a later reset
+  event shows up without another change to this function.
+  """
+  if field.ndim >= 2 and field.shape[0] in (1, num_envs):
+    if field.shape[0] == num_envs:
+      return field
+    return field.expand(num_envs, *field.shape[1:])
+  return field.unsqueeze(0).expand(num_envs, *field.shape)
+
+
+def _default_body_ipos(
+  env: ManagerBasedRlEnv,
+  torso: int,
+  live: torch.Tensor,
+) -> torch.Tensor:
+  """Compiled COM of ``back_torso``, broadcast to the live tensor."""
+  default = env.sim.get_default_field("body_ipos")
+  default = default.to(device=live.device, dtype=live.dtype)
+  if default.ndim == live.ndim and default.shape[0] == live.shape[0]:
+    return default[:, torso]
+  return default[torso]
+
+
+def _wheel_geom_ids(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
+  """Global geom ids of the eight wheel collision geoms, in sensor order."""
+  cached = getattr(env, "_privileged_wheel_geom_ids", None)
+  if isinstance(cached, torch.Tensor) and cached.numel() == _WHEEL_COUNT:
+    return cached
+  local, names = asset.find_geoms(_WHEEL_GEOM_NAMES, preserve_order=True)
+  if len(local) != _WHEEL_COUNT:
+    raise ValueError(
+      f"Expected {_WHEEL_COUNT} wheel geoms {_WHEEL_GEOM_NAMES}, found {names}."
+    )
+  ids = asset.indexing.geom_ids[local].to(device=env.device, dtype=torch.long)
+  setattr(env, "_privileged_wheel_geom_ids", ids)
+  return ids
+
+
+def _wheel_geom_id_list(env: ManagerBasedRlEnv, asset: Entity) -> tuple[int, ...]:
+  """Python ids for the wheel geoms, cached so the contact loop does not sync."""
+  cached = getattr(env, "_privileged_wheel_geom_id_list", None)
+  if isinstance(cached, tuple) and len(cached) == _WHEEL_COUNT:
+    return cached
+  values = tuple(int(geom_id) for geom_id in _wheel_geom_ids(env, asset).tolist())
+  setattr(env, "_privileged_wheel_geom_id_list", values)
+  return values
+
+
+def _torso_body_id(env: ManagerBasedRlEnv, asset: Entity) -> int:
+  """Global body id of ``back_torso``."""
+  cached = getattr(env, "_privileged_torso_body_id", None)
+  if isinstance(cached, int):
+    return cached
+  local, names = asset.find_bodies((_TORSO_BODY_NAME,), preserve_order=True)
+  if len(local) != 1:
+    raise ValueError(f"Expected one {_TORSO_BODY_NAME!r} body, found {names}.")
+  body_id = int(asset.indexing.body_ids[local[0]].item())
+  setattr(env, "_privileged_torso_body_id", body_id)
+  return body_id
+
+
+def _nonrobot_geom_mask(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
+  """True for geom ids that do not belong to the robot."""
+  cached = getattr(env, "_privileged_nonrobot_geoms", None)
+  if isinstance(cached, torch.Tensor):
+    return cached
+  ngeom = int(_with_world(env.sim.model.geom_friction, env.num_envs).shape[1])
+  is_robot = torch.zeros(ngeom, dtype=torch.bool, device=env.device)
+  robot_ids = asset.indexing.geom_ids.to(device=env.device, dtype=torch.long)
+  is_robot[robot_ids] = True
+  mask = ~is_robot
+  setattr(env, "_privileged_nonrobot_geoms", mask)
+  return mask
+
+
+def _finite(values: torch.Tensor) -> torch.Tensor:
+  """Replace NaN and inf so one bad contact cannot poison the rollout."""
+  return torch.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)

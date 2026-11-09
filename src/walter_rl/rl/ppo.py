@@ -147,3 +147,46 @@ def _distribution_cfg(distribution: str) -> dict:
       "std_type": "scalar",
     }
   raise ValueError(f"Unknown action distribution: {distribution}")
+
+
+_PRIVILEGED_TEACHER_STEPS = 24
+_PRIVILEGED_ACTOR_CLASS = "walter_rl.rl.privileged_actor:PrivilegedTeacherModel"
+_PRIVILEGED_LATENT_DIM = 32
+_PRIVILEGED_ENCODER_HIDDEN = (256, 128)
+
+
+def privileged_teacher_ppo_runner_cfg(
+  *,
+  max_iterations: int,
+  experiment_name: str = "walter_fs_privileged_teacher",
+  save_interval: int = 50,
+  clip_actions: float | None = None,
+) -> dict:
+  """PPO config for the privileged teacher.
+
+  Same optimizer, entropy, and Gaussian settings as ``walter_ppo_runner_cfg``.
+  The rollout is 24 steps. The actor encodes ``privileged`` to a 32-D latent.
+  The critic stays ``MLPModel`` on ``proprio_clean`` plus the raw privileged
+  vector. ``rnd_cfg`` and ``symmetry_cfg`` stay unset.
+  """
+  cfg = walter_ppo_runner_cfg(
+    max_iterations=max_iterations,
+    experiment_name=experiment_name,
+    save_interval=save_interval,
+    clip_actions=clip_actions,
+    hidden_dims=_ACTOR_HIDDEN,
+    critic_hidden_dims=_ACTOR_HIDDEN,
+    num_steps_per_env=_PRIVILEGED_TEACHER_STEPS,
+    entropy_coef=_TEACHER_ENTROPY,
+    distribution="gaussian",
+  )
+  cfg["obs_groups"] = {
+    "actor": ["proprio", "privileged"],
+    "critic": ["proprio_clean", "privileged"],
+  }
+  cfg["actor"]["class_name"] = _PRIVILEGED_ACTOR_CLASS
+  cfg["actor"]["latent_dim"] = _PRIVILEGED_LATENT_DIM
+  cfg["actor"]["encoder_hidden_dims"] = _PRIVILEGED_ENCODER_HIDDEN
+  cfg["actor"]["proprio_group"] = "proprio"
+  cfg["actor"]["privileged_group"] = "privileged"
+  return cfg

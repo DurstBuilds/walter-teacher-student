@@ -4,3 +4,5 @@ __pycache__/
 .venv/
 wandb/
 /logs/
+# Local notes not intended for version control
+/walter-teacher-student-training-plan.pdf

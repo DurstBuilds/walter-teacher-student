@@ -1,9 +1,9 @@
 """Full-scale WaLTER articulation, collisions, and nominal pose.
 
-The MJCF is the hardware model from WaLTER_Modeling: CAD meshes for the legs
-and wheels, with each link mass spread through that visual shape. Meshes do
-not collide. Wheels use ellipsoids and the body uses small spheres. CubeMars
-DC motors replace the hardware generator actuators.
+The MJCF is the hardware model from WaLTER_Modeling: CAD meshes for the body,
+legs, and wheels, with each link mass spread through that visual shape.
+Meshes do not collide. Wheels use ellipsoids and the body uses small spheres.
+CubeMars DC motors replace the hardware generator actuators.
 """
 
 from __future__ import annotations
@@ -25,10 +25,26 @@ WALTER_FS_XML: Path = Path(__file__).parent / "walter_fs.xml"
 assert WALTER_FS_XML.exists()
 
 # Extra reduction after the actuator gearbox. Datasheet torque and speed are
-# already output-side, so these ratios are applied on top.
+# already output-side, so these ratios are applied on top. The knee belt is
+# the hardware-config ratio; its tooth count has not been checked on the robot.
 HIP_GEAR_RATIO = 33
-KNEE_GEAR_RATIO = 1.6
+KNEE_GEAR_RATIO = 1.64
 WHEEL_GEAR_RATIO = 1.0
+
+# J_m * (N_int * N_ext)^2, kg·m². Gearbox inertia is omitted, so the hip and
+# knee are lower bounds. These replace the retired 5.12 / 2.88 / 0.18 values.
+HIP_ARMATURE = 8.20561
+KNEE_ARMATURE = 0.621887
+WHEEL_ARMATURE = 0.0081162
+
+# Joint-frame backdrive from one hardware test leg, N·m.
+HIP_FRICTIONLOSS = 30.0
+KNEE_FRICTIONLOSS = 14.0
+WHEEL_FRICTIONLOSS = 1.0
+
+# Passive hinge damping, N·m/(rad/s). Datasheet no-load already includes motor
+# loss, and the old placeholder of 2 cut wheel free speed in half.
+ACTUATED_JOINT_DAMPING = 0.0
 
 # Joint-side PD from the FS YAML. These hold the zero pose while the wheels drive.
 HIP_STIFFNESS = 20.0
@@ -38,9 +54,15 @@ KNEE_DAMPING = 10.0
 # Velocity gain (Nms/rad). Full wheel effort at about a 7 rad/s tracking error.
 WHEEL_VELOCITY_GAIN = 15.0
 
-# Action scales. Knee scale is radians added every physics step (dt = 5 ms),
-# so 0.03 corresponds to about 6 rad/s at action = 1.
+# Action scales. The non-teacher knee term adds this many radians to the
+# measured angle every physics step (dt = 5 ms), so 0.03 is about 6 rad/s
+# at action = 1. The privileged teacher uses the velocity scale below instead.
 KNEE_ACTION_SCALE = 0.03
+# rad/s at action = 1. Same rate as the old 0.03 rad step, with no angle wrap.
+KNEE_VELOCITY_ACTION_SCALE = 6.0
+# Velocity servo, N·m·s/rad. Stiffness stays 0 so a position target cannot
+# wind the knee back after a full turn.
+KNEE_VELOCITY_GAIN = 40.0
 WHEEL_ACTION_SCALE = 30.0
 
 # Hips are straight down at zero. ±70 deg is the mechanical stop, and the
@@ -72,12 +94,40 @@ def get_spec() -> mujoco.MjSpec:
   """Load the FS MJCF and prepare it for mjlab actuation."""
   spec = mujoco.MjSpec.from_file(str(WALTER_FS_XML))
   _name_body_geoms(spec)
+  _apply_joint_plant(spec)
   _limit_hip_joints(spec)
   _stabilize_wheel_contacts(spec)
   _add_contact_bumps(spec)
   _strip_generator_actuators(spec)
   _add_imu(spec)
   return spec
+
+
+def _apply_joint_plant(spec: mujoco.MjSpec) -> None:
+  """Write reflected inertia, dry friction, and viscous damping onto driven hinges.
+
+  The waist spring stays as authored in the MJCF.
+  """
+  for joint in spec.joints:
+    plant = _driven_joint_plant(joint.name)
+    if plant is None:
+      continue
+    armature, frictionloss = plant
+    joint.armature = armature
+    joint.frictionloss = frictionloss
+    # Hinge damping is the first entry. The other two are unused on a 1-DoF joint.
+    joint.damping[0] = ACTUATED_JOINT_DAMPING
+
+
+def _driven_joint_plant(name: str) -> tuple[float, float] | None:
+  """Armature and frictionloss for a hip, knee, or axle."""
+  if name.endswith("_hip"):
+    return HIP_ARMATURE, HIP_FRICTIONLOSS
+  if name.endswith("_knee"):
+    return KNEE_ARMATURE, KNEE_FRICTIONLOSS
+  if re.fullmatch(r".*_axle[12]", name):
+    return WHEEL_ARMATURE, WHEEL_FRICTIONLOSS
+  return None
 
 
 def _limit_hip_joints(spec: mujoco.MjSpec) -> None:
@@ -131,13 +181,14 @@ def _strip_generator_actuators(spec: mujoco.MjSpec) -> None:
 def _add_contact_bumps(spec: mujoco.MjSpec) -> None:
   """Add small spheres so body contact does not flood heightfield collisions.
 
-  The torso boxes and leg meshes would each generate dozens of heightfield
+  The body boxes and leg capsules would each generate dozens of heightfield
   contacts if they collided, and MuJoCo drops the pair once that count hits
   50. Wheels keep their ellipsoids. Belly and leg bumps are the only other
-  colliders, and the torso bumps are what the fall sensor watches.
+  colliders, and the belly bumps are what the fall sensor watches.
   """
-  _add_belly_bumps(spec.body("torso"), (-0.15, 0.15))
-  _add_belly_bumps(spec.body("head"), (-0.08, 0.08))
+  # Short rear box is centered on back_torso. Long front box spans x = 0 to 0.46.
+  _add_belly_bumps(spec.body("back_torso"), (-0.08, 0.08))
+  _add_belly_bumps(spec.body("front_torso"), (0.12, 0.34))
   for body in spec.bodies:
     if body.name.endswith("_thigh"):
       _add_sphere(body, f"{body.name}_bump", [0.0, 0.0, -0.09])
@@ -163,7 +214,7 @@ def _add_sphere(body: mujoco.MjsBody, name: str, pos: list[float]) -> None:
 
 def _add_imu(spec: mujoco.MjSpec) -> None:
   """Add the gyro and velocimeter the velocity task reads as robot/imu_*."""
-  spec.body("torso").add_site(
+  spec.body("back_torso").add_site(
     name="imu", pos=[0.0, 0.0, 0.0], size=[0.01, 0.01, 0.01]
   )
   spec.add_sensor(

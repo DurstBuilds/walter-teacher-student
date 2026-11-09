@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import math
+import warnings
+from pathlib import Path
+
+import torch
 from dataclasses import replace
 from itertools import combinations
 from typing import Literal
 
+from mjlab.actuator import DcMotorActuatorCfg
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.envs.mdp.actions import (
@@ -17,7 +22,7 @@ from mjlab.envs.mdp.actions import (
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.metrics_manager import MetricsTermCfg
-from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
@@ -31,14 +36,35 @@ from mjlab.sensor import (
 from mjlab.tasks.velocity import mdp
 from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
-from mjlab.terrains.config import box_random_grid, flat, pyramid_stairs, pyramid_stairs_inv
+from mjlab.terrains.config import (
+  box_random_grid,
+  flat,
+  pyramid_stairs,
+  pyramid_stairs_inv,
+  random_rough,
+  wave_terrain,
+)
 from mjlab.terrains.terrain_generator import TerrainGeneratorCfg
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 
+from walter_rl.tasks.velocity.mdp.curriculums import (
+  face_tile_forward,
+  gate_phase_a_columns,
+  latch_spawn_yaw,
+  log_teacher_schedule,
+  terrain_levels_with_bump_gate,
+  update_bump_wheel_phase,
+  write_cot_weight,
+)
+from walter_rl.tasks.velocity.mdp.wheel_lock import LockableWheelVelocityActionCfg
+from walter_rl.tasks.velocity.mdp.course import course_generator_cfg
+from walter_rl.tasks.velocity.mdp.speed_bump import BoxSpeedBumpCfg, HfSpeedBumpRoundCfg
 from walter_rl.assets.walter_fs.walter_constants import (
   HIP_ACTION_SCALE,
   HIP_ANGLE_LIMIT,
   KNEE_ACTION_SCALE,
+  KNEE_VELOCITY_ACTION_SCALE,
+  KNEE_VELOCITY_GAIN,
   RIDE_HEIGHT_MAX,
   RIDE_HEIGHT_MIN,
   WHEEL_ACTION_SCALE,
@@ -49,11 +75,21 @@ from walter_rl.tasks.velocity.mdp import (
   drive_forward,
   drive_state_outside_band,
   drive_state_rate_l2,
+  body_ang_vel_xy_l2,
+  clipped_height_scan,
+  cost_of_transport,
+  cost_of_transport_metric,
+  body_roll_l2,
+  hip_inward,
+  hip_outward_stance,
   finite_builtin_sensor,
   finite_height_scan,
   finite_joint_pos_rel,
   finite_joint_vel_rel,
   finite_projected_gravity,
+  mechanical_power,
+  motor_torques,
+  physics_parameters,
   KneeStuckTumble,
   track_body_forward,
   reverse_drive,
@@ -62,27 +98,11 @@ from walter_rl.tasks.velocity.mdp import (
   gated_track_teacher_action,
   head_level,
   hold_spawn_heading,
+  orientation_error,
   joint_pos_sincos,
-  last_policy_action,
   teacher_policy_action,
-  terrain_level,
-  tumble_latch_timers,
-  knee_tumble,
-  knee_tumble_reverse,
-  knee_waste,
-  joint_torques,
-  wheel_torques,
-  non_finite_root,
-  tumble_applied,
-  policy_action_rate_l2,
-  climb_tumble,
-  footprint_downhill_tumble,
-  footprint_height_profile,
-  footprint_scan_pattern,
-  forward_progress,
   predictive_knee_tumble,
   torso_contact_flag,
-  unneeded_tumble,
   spawn_heading_error,
   teacher_action_mse,
   SkillTerrainCurriculum,
@@ -93,18 +113,77 @@ from walter_rl.tasks.velocity.mdp import (
   spawn_traversal_pose,
   terrain_levels_along_spawn,
   terrain_levels_hold_max,
+  wheel_contact_flags,
+  wheel_contact_force,
+  wheel_contact_fraction,
+  wheel_slip,
   track_lin_vel_xy,
   wrap_terrain_levels,
   track_ride_height,
   limb_torque_l2,
   wheel_wheel_collision,
+  tumble_applied,
+  non_finite_root,
+  knee_tumble,
+  knee_tumble_reverse,
+  knee_waste,
 )
 
-# Physics is 200 Hz (5 ms). 20 substeps is a 10 Hz policy step.
-_POLICY_DECIMATION = 20
-# Rough training has eight sub-terrain columns. The critic one-hot is padded to
-# this width so checkpoints load on rough-test (seven columns) or flat play.
-_STATE_MACHINE_TERRAIN_COLUMN_SLOTS = 8
+# ---------------------------------------------------------------------------
+# Reward weights — tune here. Weight 0 keeps the term registered but pays nothing.
+# ---------------------------------------------------------------------------
+
+# Privileged 16-D teacher (--teacher training).
+TEACHER_FORWARD_TRACK_WEIGHT = 2.0
+TEACHER_YAW_TRACK_WEIGHT = 1.0
+TEACHER_UPRIGHT_WEIGHT = -1.0  # 1 + g_z is 0 level, 1 on the side.
+TEACHER_WHEEL_CONTACT_WEIGHT = 1.5  # Eight of eight wheels on ground → full weight.
+TEACHER_ACTION_RATE_WEIGHT = -0.05
+TEACHER_LIMB_TORQUE_WEIGHT = -1.0e-4
+TEACHER_ROLL_PITCH_WEIGHT = -0.01
+TEACHER_TORSO_CONTACT_WEIGHT = -1.0
+TEACHER_SLIP_WEIGHT = -0.5
+TEACHER_HIP_STANCE_WEIGHT = -0.5
+TEACHER_BODY_ROLL_WEIGHT = -0.5
+TEACHER_WHEEL_COLLISION_WEIGHT = -1.0
+TEACHER_COT_WEIGHT = 0.0  # Scheduled via curriculum; base registration weight.
+
+# 17-D student (TeacherStudentEnv) and shared simple velocity rewards.
+FORWARD_TRACK_WEIGHT = 2.0  # Body-x speed vs command.
+HEADING_HOLD_WEIGHT = 0.0  # Spawn heading, except while tumbling.
+YAW_TRACK_WEIGHT = 1.0
+UPRIGHT_WEIGHT = 0.2
+ACTION_RATE_WEIGHT = -1.0  # Joint command changes (50 Hz policy).
+HEAD_LEVEL_WEIGHT = -0.01
+WHEEL_COLLISION_WEIGHT = -1.0
+KNEE_STUCK_TUMBLE_WEIGHT = 0.0
+TRACK_TEACHER_WEIGHT = 1.0  # Match PD teacher; kernel in [0, 1], peak ~0.5.
+PREDICTIVE_KNEE_TUMBLE_WEIGHT = 2.0
+STUCK_SPEED_WEIGHT = -1.0
+REVERSE_DRIVE_WEIGHT = -5.0  # Squared backward speed while commanded forward.
+DRIVE_STATE_RATE_WEIGHT = -0.05
+DRIVE_STATE_BAND_WEIGHT = -0.2  # Raw drive_state outside ±0.5.
+
+# Base rough velocity scene (PD play and scene builders).
+ROUGH_TRACK_LIN_VEL_XY_WEIGHT = 2.0
+ROUGH_YAW_TRACK_WEIGHT = 1.0
+ROUGH_UPRIGHT_WEIGHT = 0.1
+ROUGH_ACTION_RATE_WEIGHT = -0.02
+ROUGH_RIDE_HEIGHT_WEIGHT = 0.2
+ROUGH_HEAD_LEVEL_WEIGHT = -1.0
+ROUGH_KNEE_TUMBLE_WEIGHT = 3.0
+ROUGH_KNEE_TUMBLE_REVERSE_WEIGHT = -2.0
+ROUGH_KNEE_WASTE_WEIGHT = -6.0
+ROUGH_CLIMB_VZ_WEIGHT = 1.5
+ROUGH_DRIVE_FORWARD_WEIGHT = 1.0
+
+# Kernel widths (not reward weights).
+HEADING_HOLD_STD = 0.5
+TRACK_TEACHER_STD = 1.0
+_LIN_VEL_STD = math.sqrt(0.25)
+_ANG_VEL_STD = math.sqrt(0.5)
+_STUCK_SPEED_STD = 0.1
+
 _HIP_WAIST_JOINTS = (r".*_hip", "waist")
 _KNEE_JOINTS = (r".*_knee",)
 _LEGGED_REWARD_TERMS = (
@@ -220,50 +299,60 @@ def walter_fs_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   return cfg
 
 
-# REWARD WEIGHTS
-# Tune these. Every term is registered. A weight of 0 leaves it on and pays nothing.
-FORWARD_TRACK_WEIGHT = 2.0  # Drive at the commanded speed along body x.
-HEADING_HOLD_WEIGHT = 0.0  # Stay pointed the way it spawned, except while tumbling.
-YAW_TRACK_WEIGHT = 1.0  # Match the commanded turn rate.
-UPRIGHT_WEIGHT = 0.2  # Keep the torso upright.
-ACTION_RATE_WEIGHT = -1  # Penalize changes in the tumble toggle and tank hip.
-HEAD_LEVEL_WEIGHT = -0.01  # Penalize the head rolling off level.
-WHEEL_COLLISION_WEIGHT = -1.0  # One count per touching wheel pair.
-LIMB_TORQUE_PENALTY_WEIGHT = -0.005  # Penalize hip and knee torque relative to rated torque.
-KNEE_STUCK_TUMBLE_WEIGHT = 0.0  # Pay for knee spin while falling behind the speed command.
-TRACK_TEACHER_WEIGHT = 1  # Match the PD teacher; kernel in [0, 1], so peak is 0.5.
-PREDICTIVE_KNEE_TUMBLE_WEIGHT = 2.0  # Pay for knee spin when an upward step is still ahead.
-# Per radian of nose-down pitch while tumbling toward a drop. A 12 cm stair
-# is about 22 deg, so this is about -2.3/s and outweighs the tumble bonus.
-DOWNHILL_TUMBLE_WEIGHT = -6.0
-STUCK_SPEED_WEIGHT = -1.0  # Penalize body-x speed near zero while commanded forward.
-# Squared backward speed (m/s)^2 while commanded forward. At 1 m/s this is
-# -5/s, more than the forward-tracking peak, so a stair backup does not pay.
-REVERSE_DRIVE_WEIGHT = -5.0
-DRIVE_STATE_RATE_WEIGHT = -0.05  # Squared change of the raw drive_state sample.
-DRIVE_STATE_BAND_WEIGHT = -0.2  # Squared amount raw drive_state sits outside ±0.5.
-
-# State-machine table at a 10 Hz policy step. The constants above stay on the
-# teacher and the 50 Hz tasks. Action rate is smaller because the step is 5x longer.
-SM_FORWARD_TRACK_WEIGHT = 1.0
-SM_FORWARD_PROGRESS_WEIGHT = 2.0
-SM_CLIMB_TUMBLE_WEIGHT = 1.5
-SM_UNNEEDED_TUMBLE_WEIGHT = -1.0
-SM_STUCK_SPEED_WEIGHT = -0.5
-SM_ACTION_RATE_WEIGHT = -0.1
-SM_TORSO_CONTACT_WEIGHT = -2.0
-_ROBOT_MASS_KG = 101.46
-_HARD_TORSO_CONTACT_N = 0.3 * _ROBOT_MASS_KG * 9.81
-
-# Kernel widths for the terms above. These are not weights.
-HEADING_HOLD_STD = 0.5
-TRACK_TEACHER_STD = 1.0
-_LIN_VEL_STD = math.sqrt(0.25)
-_ANG_VEL_STD = math.sqrt(0.5)
-_STUCK_SPEED_STD = 0.1
+_COURSE_SPEED_M_S = 1.0
 
 
-RlSceneName = Literal["flat", "rough", "rough-test", "stairs"]
+def walter_fs_course_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+  """Straight evaluation lane. The command is 1 m/s with no yaw."""
+  cfg = walter_fs_rough_env_cfg(play=play)
+  _install_course_terrain(cfg)
+  _pin_course_command(cfg)
+  return cfg
+
+
+def _install_course_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Replace the grid with the single course tile and spawn on the run-up."""
+  assert cfg.scene.terrain is not None
+  cfg.scene.terrain.terrain_type = "generator"
+  cfg.scene.terrain.terrain_generator = course_generator_cfg()
+  cfg.scene.terrain.max_init_terrain_level = 0
+  cfg.curriculum.pop("terrain_levels", None)
+  cfg.terminations.pop("out_of_terrain_bounds", None)
+  cfg.viewer.distance = 6.0
+  cfg.viewer.elevation = -15.0
+  _pin_course_spawn(cfg)
+
+
+def _pin_course_spawn(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Keep the reset on the run-up, facing tile +x."""
+  pose = cfg.events["reset_base"].params["pose_range"]
+  pose["x"] = (0.0, 0.0)
+  pose["y"] = (0.0, 0.0)
+  pose["yaw"] = (0.0, 0.0)
+
+
+def _pin_course_command(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Hold a 1 m/s forward command. Lateral speed and yaw stay at zero."""
+  twist = cfg.commands["twist"]
+  assert isinstance(twist, UniformVelocityCommandCfg)
+  twist.heading_command = False
+  twist.rel_standing_envs = 0.0
+  twist.rel_heading_envs = 0.0
+  twist.rel_forward_envs = 0.0
+  twist.rel_world_envs = 0.0
+  twist.rel_max_ride_height_envs = 1.0
+  twist.lin_vel_x_power = 1.0
+  twist.zero_ang_vel_prob = 1.0
+  twist.resampling_time_range = (1.0e6, 1.0e6 + 1.0)
+  twist.ranges.lin_vel_x = (_COURSE_SPEED_M_S, _COURSE_SPEED_M_S)
+  twist.ranges.lin_vel_y = (0.0, 0.0)
+  twist.ranges.ang_vel_z = (0.0, 0.0)
+  twist.ranges.heading = None
+  if twist.ranges.ride_height is not None:
+    twist.ranges.ride_height = (1.0, 1.0)
+
+
+RlSceneName = Literal["flat", "rough", "rough-test", "stairs", "teacher", "course"]
 
 
 def walter_fs_rl_env_cfg(
@@ -285,6 +374,8 @@ def walter_fs_rl_env_cfg(
     "rough": walter_fs_rough_env_cfg,
     "rough-test": walter_fs_rough_test_env_cfg,
     "stairs": walter_fs_stairs_env_cfg,
+    "teacher": walter_fs_teacher_terrain_env_cfg,
+    "course": walter_fs_course_env_cfg,
   }
   cfg = scenes[task](play=play)
   _configure_simple_commands(cfg)
@@ -299,6 +390,8 @@ def walter_fs_rl_env_cfg(
   if task != "rough-test":
     _track_spawn_heading(cfg)
     _pin_hard_inverted_stairs(cfg)
+  if task == "course":
+    _pin_course_command(cfg)
   return cfg
 
 
@@ -333,7 +426,7 @@ def _configure_rough_test_curriculum(cfg: ManagerBasedRlEnvCfg) -> None:
   )
 
 
-def _configure_state_machine_rough_scene(
+def _configure_rough_training_scene(
   cfg: ManagerBasedRlEnvCfg,
   *,
   play: bool,
@@ -342,6 +435,22 @@ def _configure_state_machine_rough_scene(
   _configure_rough_training_terrain(cfg)
   if not play:
     _configure_traversal_curriculum(cfg)
+
+
+def _terrain_scene_cfg(task: RlSceneName, *, play: bool) -> ManagerBasedRlEnvCfg:
+  """Ground layout for ``task``, including the rough training column mix."""
+  scenes = {
+    "flat": walter_fs_flat_env_cfg,
+    "rough": walter_fs_rough_env_cfg,
+    "rough-test": walter_fs_rough_test_env_cfg,
+    "stairs": walter_fs_stairs_env_cfg,
+    "teacher": walter_fs_teacher_terrain_env_cfg,
+    "course": walter_fs_course_env_cfg,
+  }
+  cfg = scenes[task](play=play)
+  if task == "rough":
+    _configure_rough_training_scene(cfg, play=play)
+  return cfg
 
 
 def _track_spawn_heading(cfg: ManagerBasedRlEnvCfg) -> None:
@@ -366,11 +475,9 @@ def walter_fs_teacher_env_cfg(
 ) -> ManagerBasedRlEnvCfg:
   """Velocity task on ``task`` terrain, matching a scan-conditioned PD target.
 
-  Actor and critic see the same terms as the state-machine policy: front and
-  rear height grids, proprioception, the twist command, and the applied
-  tumble bit over 0.5 s. Neither sees the privileged critic extras. The
-  previous-action term is the 17-D student command. The env decodes that
-  into the 16-D plant command.
+  Actor and critic share front and rear height grids, proprioception, the
+  twist command, and the applied tumble bit over 0.5 s. The action term is
+  the 17-D student command; the env decodes it into the 16-D plant command.
 
   On a flat scan the stored teacher action is the reactive PD. When the
   match gate is off, that action is the same PD command with tumble forced
@@ -383,7 +490,7 @@ def walter_fs_teacher_env_cfg(
   """
   cfg = walter_fs_rl_env_cfg(play=play, task=task)
   if task == "rough":
-    _configure_state_machine_rough_scene(cfg, play=play)
+    _configure_rough_training_scene(cfg, play=play)
   _install_split_scans(cfg)
   _configure_teacher_observations(cfg)
   cfg.rewards["track_teacher"] = RewardTermCfg(
@@ -423,81 +530,31 @@ def walter_fs_teacher_env_cfg(
   return cfg
 
 
-def walter_fs_state_machine_env_cfg(
-  play: bool = False,
-  task: RlSceneName = "flat",
-) -> ManagerBasedRlEnvCfg:
-  """PD inner loop with a learned tumble toggle and tank hip offset.
-
-  Actor and critic see the head and torso height grids, projected gravity,
-  hip and knee torque, wheel torque, the twist command, and the applied tumble mode over
-  the last 0.5 s. The policy action is two numbers: the tumble toggle and
-  a hip offset from 0 to 30 degrees. Tank Mode stays on and the tank knee
-  command stays at zero. PD still writes the 16 joint targets. The
-  stall-integral tumble gate is not used.
-  """
-  cfg = walter_fs_rl_env_cfg(play=play, task=task)
-  # Set before observations so tumble memory counts policy steps, not PD ticks.
-  cfg.decimation = _POLICY_DECIMATION
-  if task == "rough":
-    _configure_state_machine_rough_scene(cfg, play=play)
-  _configure_state_machine_contact(cfg)
-  _install_footprint_scan(cfg)
-  _configure_state_machine_observations(cfg)
-  _configure_state_machine_rewards(cfg)
-  return cfg
-
-
-_AXLE_JOINTS = (r".*_axle\d",)
 _HIP_JOINTS = (r".*_hip",)
+_ACTUATED_JOINTS = (r".*_hip", r".*_knee", r".*_axle[12]")
 
 
 def _configure_teacher_observations(cfg: ManagerBasedRlEnvCfg) -> None:
-  """State-machine policy terms for both networks. No privileged critic."""
-  cfg.observations["actor"].terms = _teacher_terms(cfg, noisy=True)
-  cfg.observations["critic"].terms = _teacher_terms(cfg, noisy=False)
+  """Split height scans and proprioception for actor and critic."""
+  cfg.observations["actor"].terms = _teacher_student_terms(cfg, noisy=True)
+  cfg.observations["critic"].terms = _teacher_student_terms(cfg, noisy=False)
 
 
-def _teacher_terms(
+def _teacher_student_terms(
   cfg: ManagerBasedRlEnvCfg,
   *,
   noisy: bool,
 ) -> dict[str, ObservationTermCfg]:
-  """State-machine policy terms, with the 17-D student action in place of the 2-D one."""
-  terms = _state_machine_terms(cfg, noisy=noisy)
-  ordered: dict[str, ObservationTermCfg] = {}
-  for name, term in terms.items():
-    if name == "last_policy_action":
-      ordered["actions"] = ObservationTermCfg(func=teacher_policy_action)
-      continue
-    ordered[name] = term
-  return ordered
+  """17-D student observations: split scans plus the decoded plant command."""
+  return _scan_policy_terms(cfg, noisy=noisy)
 
 
-def _configure_state_machine_observations(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Height grids, proprioception, and a privileged critic.
-
-  The front grid is attached to the front torso and the rear grid to the back torso.
-  Each is 1 m by 1 m with an 8×8 grid, so each field has 64 rays.
-  The near edge sits 0.1 m outside that body's box. Tumble memory is the
-  applied mode, oldest to newest, over the same 0.5 s the latch stays on.
-  The actor adds the gyro, hip angles, knee sin/cos, joint and wheel
-  torques, and the last policy action.
-  The critic sees those without noise, plus body velocity, joint rates, the
-  footprint profile, the terrain row, and the latch timers.
-  """
-  _install_split_scans(cfg)
-  cfg.observations["actor"].terms = _state_machine_terms(cfg, noisy=True)
-  cfg.observations["critic"].terms = _state_machine_terms(cfg, noisy=False)
-  cfg.observations["critic"].terms.update(_privileged_terms())
-
-
-def _state_machine_terms(
+def _scan_policy_terms(
   cfg: ManagerBasedRlEnvCfg,
   *,
   noisy: bool,
 ) -> dict[str, ObservationTermCfg]:
-  """Terms shared by the actor and the critic."""
+  """Front and rear height grids, proprioception, command, and tumble memory."""
   return {
     "height_scan_front": _split_height_scan_term("terrain_scan_front", noisy=noisy),
     "height_scan_rear": _split_height_scan_term("terrain_scan_rear", noisy=noisy),
@@ -508,47 +565,12 @@ def _state_machine_terms(
       func=joint_pos_sincos,
       params={"asset_cfg": SceneEntityCfg("robot", joint_names=_KNEE_JOINTS)},
     ),
-    "joint_torques": ObservationTermCfg(
-      func=joint_torques,
-      params={"asset_cfg": SceneEntityCfg("robot")},
-    ),
-    "wheel_torques": ObservationTermCfg(
-      func=wheel_torques,
-      params={"asset_cfg": SceneEntityCfg("robot")},
-    ),
     "command": ObservationTermCfg(
       func=mdp.generated_commands,
       params={"command_name": "twist"},
     ),
-    "last_policy_action": ObservationTermCfg(func=last_policy_action),
+    "actions": ObservationTermCfg(func=teacher_policy_action),
     "tumble_applied": _tumble_memory_term(cfg),
-  }
-
-
-def _privileged_terms() -> dict[str, ObservationTermCfg]:
-  """Sim-only terms. These are not on the actor."""
-  return {
-    "base_lin_vel": ObservationTermCfg(
-      func=finite_builtin_sensor,
-      params={"sensor_name": "robot/imu_lin_vel"},
-    ),
-    "joint_vel": ObservationTermCfg(
-      func=finite_joint_vel_rel,
-      params={
-        "asset_cfg": SceneEntityCfg(
-          "robot", joint_names=_KNEE_JOINTS + _AXLE_JOINTS
-        ),
-      },
-    ),
-    "footprint_scan": ObservationTermCfg(
-      func=footprint_height_profile,
-      params={"sensor_name": "footprint_scan"},
-    ),
-    "terrain_level": ObservationTermCfg(
-      func=terrain_level,
-      params={"column_slots": _STATE_MACHINE_TERRAIN_COLUMN_SLOTS},
-    ),
-    "tumble_latch": ObservationTermCfg(func=tumble_latch_timers),
   }
 
 
@@ -573,8 +595,9 @@ def _hip_pos_term(*, noisy: bool) -> ObservationTermCfg:
 
 
 # Outward face distance in each segment's body frame (+x forward).
-_FRONT_FACE_X = 0.15
-_BACK_FACE_X = 0.23
+# The long box ends 0.46 m ahead of the waist. The short box ends 0.15 m aft of the root.
+_FRONT_FACE_X = 0.46
+_BACK_FACE_X = 0.15
 _SPLIT_SCAN_GAP = 0.1
 _SPLIT_SCAN_SIZE = (1.0, 1.0)
 # Eight samples along each axis on a 1 m field (64 rays total).
@@ -593,11 +616,11 @@ def _install_split_scans(cfg: ManagerBasedRlEnvCfg) -> None:
   names = {sensor.name for sensor in sensors}
   if "terrain_scan_front" not in names:
     sensors.append(
-      _split_scan_sensor("terrain_scan_front", "head", _FRONT_SCAN_OFFSET_X)
+      _split_scan_sensor("terrain_scan_front", "front_torso", _FRONT_SCAN_OFFSET_X)
     )
   if "terrain_scan_rear" not in names:
     sensors.append(
-      _split_scan_sensor("terrain_scan_rear", "torso", _REAR_SCAN_OFFSET_X)
+      _split_scan_sensor("terrain_scan_rear", "back_torso", _REAR_SCAN_OFFSET_X)
     )
   cfg.scene.sensors = tuple(sensors)
 
@@ -617,7 +640,7 @@ def _split_scan_sensor(name: str, body: str, offset_x: float) -> RayCastSensorCf
     exclude_parent_body=True,
     include_geom_groups=(0,),
     debug_vis=True,
-    debug_vis_enabled=False,
+    debug_vis_enabled=True,
   )
 
 
@@ -649,97 +672,6 @@ def _split_height_scan_term(sensor_name: str, *, noisy: bool) -> ObservationTerm
     params={"sensor_name": sensor_name},
     noise=Unoise(n_min=-0.1, n_max=0.1) if noisy else None,
     scale=1.0 / _TERRAIN_SCAN_MAX_DISTANCE,
-  )
-
-
-def _configure_state_machine_contact(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Remember every substep of belly force and terminate only on a hard hit."""
-  for sensor in cfg.scene.sensors or ():
-    if sensor.name == "torso_ground_touch":
-      sensor.history_length = _POLICY_DECIMATION
-  term = cfg.terminations.get("torso_contact")
-  if term is not None:
-    term.params["force_threshold"] = _HARD_TORSO_CONTACT_N
-
-
-def _install_footprint_scan(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Add the privileged height grid used by the climb and downhill gates."""
-  sensors = [
-    sensor
-    for sensor in (cfg.scene.sensors or ())
-    if sensor.name != "footprint_scan"
-  ]
-  pattern = footprint_scan_pattern()
-  sensors.append(
-    RayCastSensorCfg(
-      name="footprint_scan",
-      frame=ObjRef(type="body", name="torso", entity="robot"),
-      ray_alignment="yaw",
-      pattern=GridPatternCfg(
-        size=pattern["size"],
-        resolution=pattern["resolution"],
-        offset=pattern["offset"],
-      ),
-      max_distance=_TERRAIN_SCAN_MAX_DISTANCE,
-      exclude_parent_body=True,
-      include_geom_groups=(0,),
-      debug_vis=False,
-    )
-  )
-  cfg.scene.sensors = tuple(sensors)
-
-
-def _configure_state_machine_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Register every reward-weight term. Zero weights stay in the table."""
-  knees = SceneEntityCfg("robot", joint_names=_KNEE_JOINTS)
-  cfg.rewards["track_linear_velocity"].weight = SM_FORWARD_TRACK_WEIGHT
-  cfg.rewards["stuck_x_velocity"].weight = SM_STUCK_SPEED_WEIGHT
-  cfg.rewards["action_rate_l2"] = RewardTermCfg(
-    func=policy_action_rate_l2,
-    weight=SM_ACTION_RATE_WEIGHT,
-  )
-  cfg.rewards["forward_progress"] = RewardTermCfg(
-    func=forward_progress,
-    weight=SM_FORWARD_PROGRESS_WEIGHT,
-    params={"command_name": "twist", "asset_cfg": SceneEntityCfg("robot")},
-  )
-  cfg.rewards["climb_tumble"] = RewardTermCfg(
-    func=climb_tumble,
-    weight=SM_CLIMB_TUMBLE_WEIGHT,
-    params={
-      "command_name": "twist",
-      "sensor_name": "footprint_scan",
-      "asset_cfg": knees,
-    },
-  )
-  cfg.rewards["unneeded_tumble"] = RewardTermCfg(
-    func=unneeded_tumble,
-    weight=SM_UNNEEDED_TUMBLE_WEIGHT,
-    params={"sensor_name": "footprint_scan"},
-  )
-  cfg.rewards["torso_contact"] = RewardTermCfg(
-    func=torso_contact_flag,
-    weight=SM_TORSO_CONTACT_WEIGHT,
-    params={"sensor_name": "torso_ground_touch"},
-  )
-  cfg.rewards["knee_stuck_tumble"].weight = KNEE_STUCK_TUMBLE_WEIGHT
-  cfg.rewards["track_teacher"] = RewardTermCfg(
-    func=gated_track_teacher_action,
-    weight=TRACK_TEACHER_WEIGHT,
-    params={"std": TRACK_TEACHER_STD, "sensor_name": "terrain_scan"},
-  )
-  cfg.rewards["limb_torque"] = RewardTermCfg(
-    func=limb_torque_l2,
-    weight=LIMB_TORQUE_PENALTY_WEIGHT,
-    params={"asset_cfg": SceneEntityCfg("robot")},
-  )
-  cfg.rewards["downhill_tumble"] = RewardTermCfg(
-    func=footprint_downhill_tumble,
-    weight=DOWNHILL_TUMBLE_WEIGHT,
-    params={
-      "sensor_name": "footprint_scan",
-      "asset_cfg": SceneEntityCfg("robot"),
-    },
   )
 
 
@@ -795,7 +727,7 @@ def _terrain_scan_sensor() -> RayCastSensorCfg:
   """Torso grid looking 1.6 m ahead and 0.8 m behind."""
   return RayCastSensorCfg(
     name="terrain_scan",
-    frame=ObjRef(type="body", name="torso", entity="robot"),
+    frame=ObjRef(type="body", name="back_torso", entity="robot"),
     ray_alignment="yaw",
     pattern=GridPatternCfg(
       size=_TERRAIN_SCAN_SIZE,
@@ -806,7 +738,7 @@ def _terrain_scan_sensor() -> RayCastSensorCfg:
     exclude_parent_body=True,
     include_geom_groups=(0,),
     debug_vis=True,
-    debug_vis_enabled=False,
+    debug_vis_enabled=True,
   )
 
 
@@ -873,7 +805,7 @@ def _configure_simple_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
       weight=UPRIGHT_WEIGHT,
       params={
         "std": math.sqrt(0.2),
-        "asset_cfg": SceneEntityCfg("robot", body_names=("torso",)),
+        "asset_cfg": SceneEntityCfg("robot", body_names=("back_torso",)),
       },
     ),
     "action_rate_l2": RewardTermCfg(
@@ -954,14 +886,14 @@ def _configure_scene(cfg: ManagerBasedRlEnvCfg) -> None:
     )
     generator.sub_terrains = sub_terrains
 
-  cfg.viewer.body_name = "torso"
+  cfg.viewer.body_name = "back_torso"
   cfg.viewer.distance = 2.8
   cfg.viewer.elevation = -10.0
 
   # The factory foot-friction event has empty geom names and randomizes every
   # friction axis, which would wipe the low wheel rolling friction.
   cfg.events.pop("foot_friction", None)
-  cfg.events["base_com"].params["asset_cfg"].body_names = ("torso",)
+  cfg.events["base_com"].params["asset_cfg"].body_names = ("back_torso",)
 
 
 def _point_terrain_scan_at_torso(cfg: ManagerBasedRlEnvCfg) -> None:
@@ -970,7 +902,9 @@ def _point_terrain_scan_at_torso(cfg: ManagerBasedRlEnvCfg) -> None:
       continue
     assert isinstance(sensor, RayCastSensorCfg)
     assert isinstance(sensor.frame, ObjRef)
-    sensor.frame.name = "torso"
+    sensor.debug_vis = True
+    sensor.debug_vis_enabled = True
+    sensor.frame.name = "back_torso"
     # Rear edge stays at -0.8 m. The extra length and a forward shift look
     # out to 1.6 m in front of the torso.
     sensor.pattern = GridPatternCfg(
@@ -984,7 +918,7 @@ def _body_height_scan() -> RayCastSensorCfg:
   """Small downward grid under the torso, used only by the ride-height reward."""
   return RayCastSensorCfg(
     name="body_height_scan",
-    frame=ObjRef(type="body", name="torso", entity="robot"),
+    frame=ObjRef(type="body", name="back_torso", entity="robot"),
     ray_alignment="yaw",
     pattern=GridPatternCfg(size=(0.3, 0.2), resolution=0.1),
     max_distance=1.0,
@@ -1017,7 +951,7 @@ def _torso_ground_sensor() -> ContactSensorCfg:
     name="torso_ground_touch",
     primary=ContactMatch(
       mode="geom",
-      pattern=(r"torso_bump_.*", r"head_bump_.*"),
+      pattern=(r"back_torso_bump_.*", r"front_torso_bump_.*"),
       entity="robot",
     ),
     secondary=ContactMatch(mode="body", pattern="terrain"),
@@ -1118,17 +1052,17 @@ def _configure_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
   lin_std = cfg.rewards["track_linear_velocity"].params["std"]
   cfg.rewards["track_linear_velocity"] = RewardTermCfg(
     func=track_lin_vel_xy,
-    weight=2.0,
+    weight=ROUGH_TRACK_LIN_VEL_XY_WEIGHT,
     params={"command_name": "twist", "std": lin_std},
   )
-  cfg.rewards["track_angular_velocity"].weight = 1.0
-  cfg.rewards["upright"].weight = 0.1
-  cfg.rewards["upright"].params["asset_cfg"].body_names = ("torso",)
+  cfg.rewards["track_angular_velocity"].weight = ROUGH_YAW_TRACK_WEIGHT
+  cfg.rewards["upright"].weight = ROUGH_UPRIGHT_WEIGHT
+  cfg.rewards["upright"].params["asset_cfg"].body_names = ("back_torso",)
   cfg.rewards["upright"].params["terrain_sensor_names"] = ("terrain_scan",)
-  cfg.rewards["action_rate_l2"].weight = -0.02
+  cfg.rewards["action_rate_l2"].weight = ROUGH_ACTION_RATE_WEIGHT
   cfg.rewards["track_ride_height"] = RewardTermCfg(
     func=track_ride_height,
-    weight=0.2,
+    weight=ROUGH_RIDE_HEIGHT_WEIGHT,
     params={
       "command_name": "twist",
       "std": 0.05,
@@ -1138,7 +1072,7 @@ def _configure_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
   )
   cfg.rewards["head_level"] = RewardTermCfg(
     func=head_level,
-    weight=-1.0,
+    weight=ROUGH_HEAD_LEVEL_WEIGHT,
     params={
       "asset_cfg": SceneEntityCfg("robot", joint_names=("waist",)),
     },
@@ -1161,22 +1095,22 @@ def _configure_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
   }
   cfg.rewards["knee_tumble"] = RewardTermCfg(
     func=knee_tumble,
-    weight=3.0,
+    weight=ROUGH_KNEE_TUMBLE_WEIGHT,
     params=dict(_knee_params),
   )
   cfg.rewards["knee_tumble_reverse"] = RewardTermCfg(
     func=knee_tumble_reverse,
-    weight=-2.0,
+    weight=ROUGH_KNEE_TUMBLE_REVERSE_WEIGHT,
     params=dict(_knee_params),
   )
   cfg.rewards["knee_waste"] = RewardTermCfg(
     func=knee_waste,
-    weight=-6.0,
+    weight=ROUGH_KNEE_WASTE_WEIGHT,
     params=dict(_knee_params),
   )
   cfg.rewards["climb_vz"] = RewardTermCfg(
     func=climb_vz,
-    weight=1.5,
+    weight=ROUGH_CLIMB_VZ_WEIGHT,
     params={
       "sensor_name": "terrain_scan",
       "rise_eps": 0.04,
@@ -1184,7 +1118,7 @@ def _configure_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
   )
   cfg.rewards["drive_forward"] = RewardTermCfg(
     func=drive_forward,
-    weight=1.0,
+    weight=ROUGH_DRIVE_FORWARD_WEIGHT,
     params={"command_name": "twist"},
   )
 
@@ -1361,3 +1295,691 @@ def _switch_to_flat_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
   cfg.rewards["upright"].params.pop("terrain_sensor_names", None)
   cfg.curriculum.pop("terrain_levels", None)
   cfg.terminations.pop("out_of_terrain_bounds", None)
+
+
+# Privileged height scan, in the back_torso frame. The waist is 0.164942 m
+# forward of that origin, and the nose is _FRONT_FACE_X ahead of the waist.
+# The front ray is 0.5 m past the nose. Length is a whole number of 5 cm
+# cells, so that ray lands on the lookahead and the rear ray stays behind
+# the rear face.
+_WAIST_FROM_ROOT_X = 0.164942
+_TEACHER_SCAN_LOOKAHEAD_M = 0.5
+_TEACHER_SCAN_RESOLUTION = 0.05
+_TEACHER_SCAN_WIDTH = 0.6
+_TEACHER_SCAN_LENGTH = 1.3
+_TEACHER_SCAN_FRONT_X = (
+  _WAIST_FROM_ROOT_X + _FRONT_FACE_X + _TEACHER_SCAN_LOOKAHEAD_M
+)
+_TEACHER_SCAN_SIZE = (_TEACHER_SCAN_LENGTH, _TEACHER_SCAN_WIDTH)
+_TEACHER_SCAN_OFFSET = (_TEACHER_SCAN_FRONT_X - _TEACHER_SCAN_LENGTH / 2, 0.0)
+# The 1.0 m by 0.6 m grid used before the lookahead was extended. Checkpoints
+# from that run have a 298-wide privileged encoder and cannot see the new rays.
+_LEGACY_SCAN_SIZE = (1.0, 0.6)
+_LEGACY_SCAN_OFFSET = (0.35, 0.0)
+# Body velocity, eight contact flags, eight forces, and the 6-D physics vector.
+_PRIVILEGED_FIXED_DIM = 3 + 8 + 8 + 6
+_TEACHER_ROWS = 10
+_TEACHER_TILE_SIZE = (8.0, 8.0)
+# Bump height in wheel radii. Row 0 is 0.5 R. Row 2 is 1 R, where a wheel
+# can no longer roll the crest, and later rows keep climbing.
+TEACHER_BUMP_HEIGHT_R = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75)
+_TEACHER_FRICTION = (0.4, 1.2)
+_TEACHER_MASS_SCALE = (0.8, 1.2)
+_TEACHER_EFFORT_SCALE = (0.8, 1.2)
+_COMMAND_DELAY_LAGS = (0, 4)
+_TORQUE_NOISE = 0.01
+
+
+def walter_fs_privileged_teacher_env_cfg(
+  play: bool = False,
+  task: RlSceneName = "teacher",
+) -> ManagerBasedRlEnvCfg:
+  """Privileged teacher. ``task`` picks the ground and the observation stays.
+
+  ``teacher`` is the speed-bump curriculum this policy trains on. Any other
+  scene name uses that scene's terrain with this same 16-D plant, scan, and
+  privileged vector, so a checkpoint can play there. Training ignores
+  ``--task`` and keeps the default.
+  """
+  cfg = walter_fs_rough_env_cfg(play=False)
+  _configure_simple_commands(cfg)
+  from walter_rl.control.full_body_pd.env import _add_waist_lock
+  from walter_rl.control.full_body_pd.gains import default_gains
+
+  _add_waist_lock(cfg, default_gains())
+  _set_command_delay(cfg)
+  # Waist lock installs an absolute knee angle. The plant below replaces it
+  # with an unbounded knee velocity and a wheel brake for bump tiles.
+  _configure_actions(cfg)
+  _install_teacher_knee_velocity(cfg)
+  _install_scene_terrain(cfg, task, play=play)
+  _install_teacher_sensors(cfg)
+  _install_teacher_observations(cfg)
+  _install_teacher_rewards(cfg)
+  _install_teacher_events(cfg)
+  _install_teacher_curriculum(cfg)
+  if play:
+    _apply_teacher_play(cfg)
+  if task == "course":
+    _pin_course_command(cfg)
+  return cfg
+
+
+def walter_fs_teacher_terrain_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+  """Speed-bump curriculum grid, on the shared velocity scene.
+
+  Flat, waves, round and square bumps, both stair pyramids, rough noise,
+  and the cube column. Playback may spawn on any row.
+  """
+  cfg = walter_fs_rough_env_cfg(play=play)
+  _install_teacher_terrain(cfg)
+  if play and cfg.scene.terrain is not None:
+    cfg.scene.terrain.max_init_terrain_level = None
+  return cfg
+
+
+def _install_scene_terrain(
+  cfg: ManagerBasedRlEnvCfg,
+  task: RlSceneName,
+  *,
+  play: bool,
+) -> None:
+  """Put ``task`` ground on ``cfg`` without changing sensors or rewards."""
+  if task == "teacher":
+    _install_teacher_terrain(cfg)
+    if play and cfg.scene.terrain is not None:
+      cfg.scene.terrain.max_init_terrain_level = None
+    return
+  if task == "course":
+    _install_course_terrain(cfg)
+    return
+  source = _terrain_scene_cfg(task, play=play)
+  assert source.scene.terrain is not None
+  cfg.scene.terrain = source.scene.terrain
+
+
+def _install_teacher_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
+  """One column per terrain, ten rows, starting on the easiest row."""
+  assert cfg.scene.terrain is not None
+  cfg.scene.terrain.terrain_type = "generator"
+  cfg.scene.terrain.terrain_generator = TerrainGeneratorCfg(
+    seed=42,
+    size=_TEACHER_TILE_SIZE,
+    border_width=20.0,
+    num_rows=_TEACHER_ROWS,
+    num_cols=8,
+    curriculum=True,
+    sub_terrains=_teacher_sub_terrains(),
+    add_lights=True,
+  )
+  cfg.scene.terrain.max_init_terrain_level = 0
+
+
+def _teacher_sub_terrains() -> dict:
+  """Flat, waves, both speed bumps, stairs, and the rough-training cubes."""
+  rough = replace(random_rough(proportion=1.0), scale_with_difficulty=True)
+  return {
+    "flat": flat(proportion=1.0),
+    "wave": wave_terrain(proportion=1.0, amplitude_range=(0.0, 0.12)),
+    "speed_bump_round": HfSpeedBumpRoundCfg(
+      proportion=1.0,
+      terrain_name="speed_bump_round",
+      height_radii=TEACHER_BUMP_HEIGHT_R,
+    ),
+    "speed_bump_square": BoxSpeedBumpCfg(
+      proportion=1.0,
+      terrain_name="speed_bump_square",
+      height_radii=TEACHER_BUMP_HEIGHT_R,
+    ),
+    "pyramid_stairs": pyramid_stairs(
+      proportion=1.0, step_height_range=_ROUGH_TRAIN_STAIR_HEIGHT
+    ),
+    "pyramid_stairs_inv": pyramid_stairs_inv(
+      proportion=1.0, step_height_range=_ROUGH_TRAIN_STAIR_HEIGHT
+    ),
+    "random_rough": rough,
+    "random_grid": _teacher_cube_grid(),
+  }
+
+
+def _teacher_cube_grid():
+  """Cube column using the rough-training height scale, not a new one."""
+  grid = box_random_grid(proportion=1.0)
+  low, high = grid.grid_height_range
+  return replace(
+    grid,
+    platform_width=2.0,
+    border_width=1.0,
+    grid_height_range=(low, low + (high - low) * _CUBE_FIELD_HEIGHT_SCALE),
+  )
+
+
+def _install_teacher_sensors(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Wheel-ground contacts plus one forward height scan. No split 8x8 grids."""
+  cfg.scene.sensors = (
+    _torso_ground_sensor(),
+    *_wheel_pair_sensors(),
+    *_wheel_ground_sensors(),
+    _privileged_height_scan(),
+  )
+
+
+def _wheel_ground_sensors() -> tuple[ContactSensorCfg, ...]:
+  """One terrain contact sensor per wheel, in ``wheel_ground_0`` order."""
+  sensors = []
+  for index, geom in enumerate(_WHEEL_GEOMS):
+    sensors.append(
+      ContactSensorCfg(
+        name=f"wheel_ground_{index}",
+        primary=ContactMatch(mode="geom", pattern=geom, entity="robot"),
+        secondary=ContactMatch(mode="body", pattern="terrain"),
+        fields=("found", "force"),
+        reduce="maxforce",
+        num_slots=1,
+      )
+    )
+  return tuple(sensors)
+
+
+def apply_checkpoint_height_scan(
+  cfg: ManagerBasedRlEnvCfg,
+  checkpoint: Path,
+) -> None:
+  """Use the height grid this checkpoint's encoder was trained on.
+
+  A newer run reaches 0.5 m past the nose. An older checkpoint still expects
+  the 1.0 m by 0.6 m grid. The scan is swapped before the environment is
+  built so the encoder width matches ``encoder.0.weight``.
+  """
+  privileged_dim = _encoder_privileged_dim(checkpoint)
+  size, offset = _scan_layout_for_dim(privileged_dim)
+  sensor = _privileged_scan_sensor(cfg)
+  sensor.pattern = GridPatternCfg(
+    size=size,
+    resolution=_TEACHER_SCAN_RESOLUTION,
+    offset=offset,
+  )
+  if size != _TEACHER_SCAN_SIZE:
+    print(
+      "[INFO] Checkpoint height scan is 1.0 m by 0.6 m. "
+      "New training uses the 1.3 m scan that reaches 0.5 m past the nose."
+    )
+
+
+def _encoder_privileged_dim(checkpoint: Path) -> int:
+  """Input width of the privileged encoder saved in ``checkpoint``."""
+  loaded = torch.load(checkpoint, map_location="cpu", weights_only=False)
+  state = loaded.get("actor_state_dict")
+  if not isinstance(state, dict) or "encoder.0.weight" not in state:
+    raise SystemExit(f"No privileged encoder in {checkpoint}.")
+  return int(state["encoder.0.weight"].shape[1])
+
+
+def _scan_layout_for_dim(privileged_dim: int) -> tuple[tuple[float, float], tuple[float, float]]:
+  """Grid size and offset whose ray count plus the fixed terms equals ``privileged_dim``."""
+  layouts = (
+    (_TEACHER_SCAN_SIZE, _TEACHER_SCAN_OFFSET),
+    (_LEGACY_SCAN_SIZE, _LEGACY_SCAN_OFFSET),
+  )
+  for size, offset in layouts:
+    if _PRIVILEGED_FIXED_DIM + _scan_ray_count(size, offset) == privileged_dim:
+      return size, offset
+  raise SystemExit(
+    f"Checkpoint privileged width {privileged_dim} does not match a known height scan."
+  )
+
+
+def _scan_ray_count(
+  size: tuple[float, float],
+  offset: tuple[float, float],
+) -> int:
+  """How many rays ``GridPatternCfg`` emits for this size and offset."""
+  pattern = GridPatternCfg(
+    size=size,
+    resolution=_TEACHER_SCAN_RESOLUTION,
+    offset=offset,
+  )
+  rays, _directions = pattern.generate_rays(None, "cpu")
+  return int(rays.shape[0])
+
+
+def _privileged_scan_sensor(cfg: ManagerBasedRlEnvCfg) -> RayCastSensorCfg:
+  """The privileged height scan already installed on ``cfg``."""
+  for sensor in cfg.scene.sensors or ():
+    if sensor.name == "privileged_height_scan":
+      assert isinstance(sensor, RayCastSensorCfg)
+      return sensor
+  raise SystemExit("Privileged teacher config has no height scan.")
+
+
+def _privileged_height_scan() -> RayCastSensorCfg:
+  """Yaw-aligned scan on the back torso, covering the body and 0.5 m past the nose."""
+  return RayCastSensorCfg(
+    name="privileged_height_scan",
+    frame=ObjRef(type="body", name="back_torso", entity="robot"),
+    ray_alignment="yaw",
+    pattern=GridPatternCfg(
+      size=_TEACHER_SCAN_SIZE,
+      resolution=_TEACHER_SCAN_RESOLUTION,
+      offset=_TEACHER_SCAN_OFFSET,
+    ),
+    max_distance=2.0,
+    exclude_parent_body=True,
+    include_geom_groups=(0,),
+    debug_vis=True,
+  )
+
+
+def _install_teacher_observations(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Noisy proprio for the actor, a clean copy for the critic, and sim-only terms."""
+  cfg.observations = {
+    "proprio": ObservationGroupCfg(
+      terms=_teacher_proprio_terms(noisy=True),
+      concatenate_terms=True,
+      enable_corruption=True,
+    ),
+    "proprio_clean": ObservationGroupCfg(
+      terms=_teacher_proprio_terms(noisy=False),
+      concatenate_terms=True,
+      enable_corruption=False,
+    ),
+    "privileged": ObservationGroupCfg(
+      terms=_teacher_privileged_terms(),
+      concatenate_terms=True,
+      enable_corruption=False,
+    ),
+  }
+
+
+def _teacher_proprio_terms(*, noisy: bool) -> dict[str, ObservationTermCfg]:
+  """Command, IMU, hips, knees, the 16 joint rates, torques, and the last action."""
+  return {
+    "command": ObservationTermCfg(
+      func=mdp.generated_commands,
+      params={"command_name": "twist"},
+    ),
+    "projected_gravity": _projected_gravity_term(noisy=noisy),
+    "base_ang_vel": _gyro_term(noisy=noisy),
+    "hip_pos": _hip_pos_term(noisy=noisy),
+    "knee_sincos": ObservationTermCfg(
+      func=joint_pos_sincos,
+      params={"asset_cfg": SceneEntityCfg("robot", joint_names=_KNEE_JOINTS)},
+    ),
+    "joint_vel": ObservationTermCfg(
+      func=finite_joint_vel_rel,
+      params={"asset_cfg": SceneEntityCfg("robot", joint_names=_ACTUATED_JOINTS)},
+    ),
+    "motor_torques": ObservationTermCfg(
+      func=motor_torques,
+      noise=Unoise(n_min=-_TORQUE_NOISE, n_max=_TORQUE_NOISE) if noisy else None,
+    ),
+    "actions": ObservationTermCfg(func=envs_mdp.last_action),
+  }
+
+
+def _teacher_privileged_terms() -> dict[str, ObservationTermCfg]:
+  """Clean body velocity, forward height scan, wheel contact, and physics."""
+  return {
+    "base_lin_vel": ObservationTermCfg(
+      func=finite_builtin_sensor,
+      params={"sensor_name": "robot/imu_lin_vel"},
+    ),
+    "height_scan": ObservationTermCfg(
+      func=clipped_height_scan,
+      params={"sensor_name": "privileged_height_scan"},
+    ),
+    "wheel_contact_flags": ObservationTermCfg(func=wheel_contact_flags),
+    "wheel_contact_force": ObservationTermCfg(func=wheel_contact_force),
+    "physics_parameters": ObservationTermCfg(func=physics_parameters),
+  }
+
+
+def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Tracking plus the COT schedule and small regularizers. No teacher match."""
+  robot = SceneEntityCfg("robot")
+  cfg.rewards = {
+    "track_linear_velocity": RewardTermCfg(
+      func=track_body_forward,
+      weight=TEACHER_FORWARD_TRACK_WEIGHT,
+      params={"command_name": "twist", "std": _LIN_VEL_STD, "asset_cfg": robot},
+    ),
+    "track_angular_velocity": RewardTermCfg(
+      func=track_yaw_rate,
+      weight=TEACHER_YAW_TRACK_WEIGHT,
+      params={"command_name": "twist", "std": _ANG_VEL_STD},
+    ),
+    "upright": RewardTermCfg(
+      func=orientation_error,
+      weight=TEACHER_UPRIGHT_WEIGHT,
+      params={
+        "asset_cfg": SceneEntityCfg("robot", body_names=("back_torso",)),
+      },
+    ),
+    "wheel_contact": RewardTermCfg(
+      func=wheel_contact_fraction,
+      weight=TEACHER_WHEEL_CONTACT_WEIGHT,
+      params={"asset_cfg": SceneEntityCfg("robot")},
+    ),
+    "wheel_wheel_collision": RewardTermCfg(
+      func=wheel_wheel_collision,
+      weight=TEACHER_WHEEL_COLLISION_WEIGHT,
+    ),
+    "cost_of_transport": RewardTermCfg(
+      func=cost_of_transport,
+      weight=TEACHER_COT_WEIGHT,
+      params={"command_name": "twist", "asset_cfg": robot},
+    ),
+    "action_rate_l2": RewardTermCfg(
+      func=mdp.action_rate_l2,
+      weight=TEACHER_ACTION_RATE_WEIGHT,
+    ),
+    "limb_torque_l2": RewardTermCfg(
+      func=limb_torque_l2,
+      weight=TEACHER_LIMB_TORQUE_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
+    "body_ang_vel_xy_l2": RewardTermCfg(
+      func=body_ang_vel_xy_l2,
+      weight=TEACHER_ROLL_PITCH_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
+    "torso_contact": RewardTermCfg(
+      func=torso_contact_flag,
+      weight=TEACHER_TORSO_CONTACT_WEIGHT,
+      params={"sensor_name": "torso_ground_touch"},
+    ),
+    "wheel_slip": RewardTermCfg(
+      func=wheel_slip_in_contact,
+      weight=TEACHER_SLIP_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
+    "hip_outward_stance": RewardTermCfg(
+      func=hip_outward_stance,
+      weight=TEACHER_HIP_STANCE_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
+    "body_roll_l2": RewardTermCfg(
+      func=body_roll_l2,
+      weight=TEACHER_BODY_ROLL_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
+  }
+  cfg.metrics = {
+    "mechanical_power": MetricsTermCfg(
+      func=mechanical_power, params={"asset_cfg": robot}
+    ),
+    "cost_of_transport_metric": MetricsTermCfg(
+      func=cost_of_transport_metric,
+      params={"command_name": "twist", "asset_cfg": robot},
+    ),
+    "hip_inward": MetricsTermCfg(func=hip_inward, params={"asset_cfg": robot}),
+    "body_roll_l2": MetricsTermCfg(func=body_roll_l2, params={"asset_cfg": robot}),
+  }
+
+
+def wheel_slip_in_contact(
+  env,
+  asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+  """Wheel slip using ground-contact flags, in axle order.
+
+  ``wheel_contact_flags`` follows the same corner order as the axle joints
+  in the MJCF, so the mask lines up with ``wheel_slip`` columns.
+  """
+  env.wheel_contact = wheel_contact_flags(env, asset_cfg)
+  return wheel_slip(env, asset_cfg)
+
+
+def _install_teacher_events(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Reset-sampled friction, mass, COM, and effort, plus 0–4 step delay."""
+  cfg.events["base_com"].mode = "reset"
+  robot = SceneEntityCfg("robot")
+  cfg.events["wheel_friction"] = EventTermCfg(
+    func=envs_mdp.dr.geom_friction,
+    mode="reset",
+    params={
+      "asset_cfg": SceneEntityCfg("robot", geom_names=_WHEEL_GEOMS),
+      "operation": "abs",
+      "ranges": _TEACHER_FRICTION,
+      "axes": [0],
+      "shared_random": True,
+    },
+  )
+  cfg.events["torso_mass"] = EventTermCfg(
+    func=scale_teacher_torso_mass,
+    mode="reset",
+    params={
+      "asset_cfg": SceneEntityCfg("robot", body_names=("back_torso",)),
+      "ranges": _TEACHER_MASS_SCALE,
+    },
+  )
+  cfg.events["motor_effort"] = EventTermCfg(
+    func=scale_teacher_effort,
+    mode="reset",
+    params={
+      "asset_cfg": robot,
+      "effort_limit_range": _TEACHER_EFFORT_SCALE,
+    },
+  )
+  cfg.events["face_tile_forward"] = EventTermCfg(
+    func=face_tile_forward,
+    mode="reset",
+  )
+  cfg.events["latch_spawn_yaw"] = EventTermCfg(
+    func=latch_spawn_yaw,
+    mode="reset",
+  )
+  cfg.events["cot_weight"] = EventTermCfg(
+    func=write_cot_weight,
+    mode="step",
+  )
+  _order_teacher_events(cfg)
+
+
+def scale_teacher_torso_mass(env, env_ids, asset_cfg: SceneEntityCfg, ranges) -> None:
+  """Scale ``back_torso`` mass. The dr helper warns that inertia is unchanged."""
+  with warnings.catch_warnings():
+    warnings.simplefilter("ignore", UserWarning)
+    envs_mdp.dr.body_mass(
+      env,
+      env_ids,
+      ranges=ranges,
+      asset_cfg=asset_cfg,
+      operation="scale",
+    )
+
+
+def scale_teacher_effort(
+  env,
+  env_ids,
+  effort_limit_range: tuple[float, float] = _TEACHER_EFFORT_SCALE,
+  asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> None:
+  """Scale motor effort and store the live ratio for ``physics_parameters``.
+
+  ``dr.effort_limits`` accepts ``DcMotorActuator`` because it is an
+  ``IdealPdActuator``. It does not return the sample, so the stored scale
+  is the applied limit divided by the nominal limit.
+  """
+  try:
+    envs_mdp.dr.effort_limits(
+      env,
+      env_ids,
+      effort_limit_range=effort_limit_range,
+      asset_cfg=asset_cfg,
+      operation="scale",
+    )
+  except TypeError:
+    _scale_effort_directly(env, env_ids, effort_limit_range, asset_cfg)
+  _store_effort_scale(env, env_ids, _mean_effort_ratio(env, env_ids))
+
+
+def _scale_effort_directly(env, env_ids, effort_limit_range, asset_cfg) -> None:
+  """Apply one scale per env when ``dr.effort_limits`` rejects the actuator."""
+  asset = env.scene[asset_cfg.name]
+  low, high = effort_limit_range
+  scale = torch.empty(len(env_ids), device=env.device).uniform_(low, high)
+  for actuator in asset.actuators:
+    default = getattr(actuator, "default_force_limit", None)
+    setter = getattr(actuator, "set_effort_limit", None)
+    if default is None or setter is None:
+      continue
+    setter(env_ids, default[env_ids] * scale.unsqueeze(-1))
+  _store_effort_scale(env, env_ids, scale)
+
+
+def _mean_effort_ratio(env, env_ids) -> torch.Tensor:
+  """Mean of live effort limit over the nominal limit, per environment."""
+  asset = env.scene["robot"]
+  ratios = []
+  for actuator in asset.actuators:
+    limit = getattr(actuator, "force_limit", None)
+    default = getattr(actuator, "default_force_limit", None)
+    if limit is None or default is None:
+      continue
+    ratio = limit[env_ids] / default[env_ids].clamp_min(1.0e-6)
+    ratios.append(ratio.reshape(len(env_ids), -1).mean(dim=-1))
+  if not ratios:
+    return torch.ones(len(env_ids), device=env.device)
+  return torch.stack(ratios, dim=0).mean(dim=0)
+
+
+def _store_effort_scale(env, env_ids, scale) -> None:
+  """Save a ``(num_envs,)`` effort scale for the privileged physics vector."""
+  stored = getattr(env, "physics_param_raw", None)
+  if not isinstance(stored, torch.Tensor) or stored.shape != (env.num_envs,):
+    stored = torch.zeros(env.num_envs, device=env.device)
+    env.physics_param_raw = stored
+  stored[env_ids] = scale.to(device=stored.device, dtype=stored.dtype)
+
+
+def _order_teacher_events(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Physics randomization, then the pose write, then the yaw latch.
+
+  Mass and COM recompute derived constants. Doing that before ``reset_base``
+  leaves the spawn pose as the last write.
+  """
+  lead = (
+    "wheel_friction",
+    "torso_mass",
+    "motor_effort",
+    "base_com",
+    "reset_base",
+    "reset_robot_joints",
+    "face_tile_forward",
+    "latch_spawn_yaw",
+  )
+  ordered = {}
+  for name in lead:
+    if name in cfg.events:
+      ordered[name] = cfg.events.pop(name)
+  ordered.update(cfg.events)
+  cfg.events = ordered
+
+
+def _set_command_delay(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Copy actuator cfgs so the shared PD robot stays at zero delay."""
+  robot = cfg.scene.entities["robot"]
+  assert robot.articulation is not None
+  low, high = _COMMAND_DELAY_LAGS
+  robot.articulation.actuators = tuple(
+    replace(act, delay_min_lag=low, delay_max_lag=high)
+    for act in robot.articulation.actuators
+  )
+
+
+def _install_teacher_knee_velocity(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Replace the knee position step with an unbounded velocity target.
+
+  Old 16-D plant, same indices as the new one:
+  ``[0:4]`` hip position, scale ±70 deg, position PD.
+  ``[4:8]`` knee position step, scale 0.03 rad each 5 ms (about 6 rad/s),
+  position PD. A held action walked a position setpoint.
+  ``[8:16]`` wheel velocity, scale 30 rad/s, velocity PD.
+
+  New plant:
+  ``[0:4]`` hip position, unchanged.
+  ``[4:8]`` knee velocity, scale 6 rad/s, no clip and no angle wrap.
+  The knee servo stiffness is 0 and the damping is the velocity gain, so
+  the hinge can pass through more than one full turn.
+  ``[8:16]`` wheel velocity, unchanged, except bump tiles in the knee-only
+  phase write a zero velocity target.
+  """
+  cfg.actions["knee_pos"] = JointVelocityActionCfg(
+    entity_name="robot",
+    actuator_names=(r".*_knee",),
+    scale=KNEE_VELOCITY_ACTION_SCALE,
+    use_default_offset=False,
+  )
+  wheel = cfg.actions["wheel_vel"]
+  cfg.actions["wheel_vel"] = LockableWheelVelocityActionCfg(
+    entity_name=wheel.entity_name,
+    actuator_names=wheel.actuator_names,
+    scale=wheel.scale,
+    use_default_offset=False,
+  )
+  robot = cfg.scene.entities["robot"]
+  assert robot.articulation is not None
+  robot.articulation.actuators = tuple(
+    _knee_velocity_servo(act) for act in robot.articulation.actuators
+  )
+
+
+def _knee_velocity_servo(cfg):
+  """Drop knee position stiffness so the velocity gain is the whole servo."""
+  if not isinstance(cfg, DcMotorActuatorCfg):
+    return cfg
+  names = cfg.target_names_expr
+  if not any(str(name).endswith("_knee") for name in names):
+    return cfg
+  return replace(cfg, stiffness=0.0, damping=KNEE_VELOCITY_GAIN)
+
+
+def _install_teacher_curriculum(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Row progress, the phase-A column gate, the wheel lock, and the log."""
+  cfg.curriculum = {
+    "terrain_levels": CurriculumTermCfg(
+      func=terrain_levels_with_bump_gate,
+      params={"command_name": "twist"},
+    ),
+    "terrain_columns": CurriculumTermCfg(func=gate_phase_a_columns),
+    "bump_wheel_phase": CurriculumTermCfg(func=update_bump_wheel_phase),
+    "teacher_schedule": CurriculumTermCfg(func=log_teacher_schedule),
+  }
+
+
+def _apply_teacher_play(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Infinite episode and a random tile. Falls still reset the viewer."""
+  cfg.episode_length_s = int(1e9)
+  cfg.observations["proprio"].enable_corruption = False
+  cfg.events.pop("push_robot", None)
+  cfg.curriculum = {}
+  cfg.terminations.pop("out_of_terrain_bounds", None)
+  _insert_event_before(
+    cfg,
+    "randomize_terrain",
+    EventTermCfg(func=envs_mdp.randomize_terrain, mode="reset", params={}),
+    before="reset_base",
+  )
+  if cfg.scene.terrain is not None:
+    cfg.scene.terrain.max_init_terrain_level = None
+
+
+def _insert_event_before(
+  cfg: ManagerBasedRlEnvCfg,
+  name: str,
+  term: EventTermCfg,
+  *,
+  before: str,
+) -> None:
+  """Place ``name`` immediately before ``before`` in the event dict."""
+  ordered = {}
+  inserted = False
+  for key, value in cfg.events.items():
+    if key == before:
+      ordered[name] = term
+      inserted = True
+    ordered[key] = value
+  if not inserted:
+    ordered[name] = term
+  cfg.events = ordered

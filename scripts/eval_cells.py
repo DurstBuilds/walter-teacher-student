@@ -178,7 +178,7 @@ def _track_torso(cfg: ManagerBasedRlEnvCfg) -> None:
   """Follow the torso so the robot stays in frame as it drives."""
   cfg.viewer.origin_type = ViewerConfig.OriginType.ASSET_BODY
   cfg.viewer.entity_name = "robot"
-  cfg.viewer.body_name = "torso"
+  cfg.viewer.body_name = "back_torso"
 
 
 def _ablate_height_scan(cfg: ManagerBasedRlEnvCfg) -> None:

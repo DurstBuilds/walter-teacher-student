@@ -15,7 +15,10 @@ from mjlab.sensor import ContactSensor
 from mjlab.utils.lab_api.math import quat_apply_inverse, wrap_to_pi, yaw_quat
 
 from walter_rl.control.full_body_pd.gains import TumbleGains
-from walter_rl.tasks.velocity.mdp.observations import motor_torques
+from walter_rl.tasks.velocity.mdp.observations import (
+  motor_torques,
+  wheel_contact_flags,
+)
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 # Longitudinal sample of the torso scan. Matches ``_TERRAIN_SCAN_RESOLUTION``.
@@ -155,32 +158,13 @@ def limb_torque_l2(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Mean squared hip and knee torque, each divided by its rated torque.
+  """Mean squared motor torque, each divided by its rated torque.
 
-  Wheel torque is omitted. The value is near 1 when every limb motor sits
-  at its continuous rating.
+  Hips, knees, and wheels all count. The value is near 1 when every motor
+  sits at its continuous rating. The reward weight supplies the sign.
   """
-  asset: Entity = env.scene[asset_cfg.name]
   rated = motor_torques(env, asset_cfg)
-  limb = _limb_actuator_mask(env, asset, rated)
-  return torch.mean(torch.square(rated[:, limb]), dim=-1)
-
-
-def _limb_actuator_mask(
-  env: ManagerBasedRlEnv,
-  asset: Entity,
-  rated: torch.Tensor,
-) -> torch.Tensor:
-  """True for actuators whose names are not wheels."""
-  mask = getattr(env, "_limb_torque_mask", None)
-  if isinstance(mask, torch.Tensor) and mask.shape[0] == rated.shape[-1]:
-    return mask
-  mask = torch.tensor(
-    ["wheel" not in name.lower() for name in asset.actuator_names],
-    device=rated.device,
-  )
-  env._limb_torque_mask = mask
-  return mask
+  return torch.mean(torch.square(rated), dim=-1)
 
 
 def policy_action_rate_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -384,6 +368,11 @@ def _torso_pitch(gravity_b: torch.Tensor) -> torch.Tensor:
   return -torch.atan2(gravity_b[:, 0], -gravity_b[:, 2])
 
 
+def _torso_roll(gravity_b: torch.Tensor) -> torch.Tensor:
+  """Roll from upright, in radians. Matches the PD roll loop on ``g_y``."""
+  return torch.atan2(gravity_b[:, 1], -gravity_b[:, 2])
+
+
 def _descent_gate(drop: torch.Tensor) -> torch.Tensor:
   """Open from 0 at a 4 cm step to 1 at an 8 cm step."""
   return _open_gate(drop)
@@ -395,9 +384,11 @@ def _open_gate(step: torch.Tensor) -> torch.Tensor:
   return ((step - _MATCH_STEP_FULL_M) / span).clamp(0.0, 1.0)
 
 
-# Nominal axle x in the back-torso frame, from the FS kinematic tree.
-_REAR_WHEEL_X = -0.027 - 0.1137
-_FRONT_WHEEL_X = 0.1754 + 0.338 + 0.1137
+# Axle x in the back_torso frame. The rear hip is 1.67 mm aft of the root.
+# The front hip is 0.366624 m forward of the waist, which itself is 0.164942 m
+# forward of the root. wheel1 is the +x axle on each shin.
+_REAR_WHEEL_X = -0.00167 - 0.1137
+_FRONT_WHEEL_X = 0.164942 + 0.366624 + 0.1137
 _FOOTPRINT_BEHIND_REAR_M = 0.25
 _FOOTPRINT_PAST_FRONT_M = 0.75
 _FOOTPRINT_AHEAD_M = 0.35
@@ -1315,3 +1306,277 @@ def _scan_clearance(
   count = valid.sum(dim=-1).clamp(min=1).to(clearance.dtype)
   mean = clearance.sum(dim=-1) / count
   return torch.nan_to_num(mean, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+# Positive mechanical work only. Regeneration is not credited.
+_GRAVITY_MPS2 = 9.81
+_COT_SPEED_FLOOR_MPS = 0.1
+# Wheel ellipsoid radius. Positive axle rate is the forward drive command.
+_WHEEL_RADIUS_M = 0.11
+_ACTUATED_JOINT_PATTERNS = (r".*_hip", r".*_knee", r".*_axle[12]")
+_WHEEL_JOINT_PATTERN = r".*_axle[12]"
+_WHEEL_CONTACT_ATTR = "wheel_contact"
+
+
+def mechanical_power(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Positive mechanical power of the actuated joints, in watts.
+
+  Each hip, knee, and wheel contributes ``max(tau * qdot, 0)``. The
+  locked waist is not included. Negative power is regeneration and is
+  dropped, so braking does not reduce the cost.
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  tau, qdot = _actuated_effort(asset)
+  return torch.relu(tau * qdot).sum(dim=-1)
+
+
+def cost_of_transport_metric(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Positive dimensionless cost of transport.
+
+  ``P_mech / (m g max(||v_cmd_xy||, 0.1))``. Speed is the commanded
+  planar twist, so stalling or speeding up cannot shrink the cost.
+  ``m`` is the sum of the robot's current body masses.
+  """
+  power = mechanical_power(env, asset_cfg)
+  return power / _transport_denominator(env, command_name, asset_cfg)
+
+
+def cost_of_transport(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Negative cost of transport. The schedule weight is applied outside.
+
+  ``r = -P_mech / (m g max(||v_cmd_xy||, 0.1))``. The curriculum writes a
+  non-negative weight, so this return stays a penalty.
+  """
+  return -cost_of_transport_metric(env, command_name, asset_cfg)
+
+
+def wheel_slip(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  contact_attr: str = _WHEEL_CONTACT_ATTR,
+) -> torch.Tensor:
+  """Mean absolute slip of wheels on the ground, in m/s.
+
+  One wheel's slip is ``|qdot * 0.11 - v_x|``, with ``v_x`` the body
+  forward speed. ``env.wheel_contact``, when set, is a ``(num_envs,)`` or
+  ``(num_envs, n_wheels)`` mask and drops wheels that are not in contact.
+  Columns follow axle joint order. With no mask, every wheel counts.
+  The reward weight is applied outside; a negative weight penalizes this
+  non-negative magnitude. No contacting wheel returns 0.
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  slip = _wheel_tangential_slip(asset)
+  mask = _wheel_contact_mask(env, slip, contact_attr)
+  if mask is None:
+    return slip.mean(dim=-1)
+  return _masked_slip(slip, mask)
+
+
+def orientation_error(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Distance from a level torso. Zero is perfect, and upside down is 2.
+
+  Projected gravity is about ``(0, 0, -1)`` when the body is upright. The
+  return is ``1 + g_z``, half the squared distance from that pose, so a
+  small tilt costs about half the tilt angle squared. The reward weight
+  supplies the sign.
+  """
+  gravity_b = _body_projected_gravity(env, asset_cfg)
+  return gravity_b[:, 2] + 1.0
+
+
+def _body_projected_gravity(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Gravity in the named body frame. The root is used when no body is set."""
+  asset: Entity = env.scene[asset_cfg.name]
+  quat = _body_quat_w(asset, asset_cfg)
+  return quat_apply_inverse(quat, asset.data.gravity_vec_w)
+
+
+def _body_quat_w(asset: Entity, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+  """World quaternion of one named body, or the root quaternion."""
+  body_ids = asset_cfg.body_ids
+  if isinstance(body_ids, slice) or len(body_ids) == 0:
+    return asset.data.root_link_quat_w
+  return asset.data.body_link_quat_w[:, body_ids, :].squeeze(1)
+
+
+def wheel_contact_fraction(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Share of wheels on the ground. All eight in contact returns 1."""
+  return wheel_contact_flags(env, asset_cfg).mean(dim=-1)
+
+
+def body_ang_vel_xy_l2(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Squared roll and pitch rate of the root, in (rad/s)^2.
+
+  The rates are body-frame, so yaw rate is left out and a heading change
+  does not mix into this term. The reward weight is applied outside.
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  rate = asset.data.root_link_ang_vel_b[:, :2]
+  return torch.sum(torch.square(rate), dim=-1)
+
+
+def body_roll_l2(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Squared roll from upright, in rad². Level is zero."""
+  asset: Entity = env.scene[asset_cfg.name]
+  return torch.square(_torso_roll(asset.data.projected_gravity_b))
+
+
+def hip_outward_stance(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Mean squared inward hip tuck, in rad².
+
+  A positive hip angle swings the thigh toward −X. That is outward on the
+  rear hips and inward on the front hips. Vertical thighs and an outward
+  splay both score 0. The reward weight supplies the sign.
+  """
+  return _hip_inward(_hip_stance_angles(env, asset_cfg))
+
+
+def hip_inward(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Mean squared inward hip angle, in rad². Outward and vertical are 0."""
+  return _hip_inward(_hip_stance_angles(env, asset_cfg))
+
+
+def hip_left_right(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Mean squared left-minus-right hip angle, in rad²."""
+  return _hip_left_right(_hip_stance_angles(env, asset_cfg))
+
+
+# Front then rear, left then right. Positive angle is toward body −X.
+_HIP_STANCE_NAMES = ("fl_hip", "fr_hip", "bl_hip", "br_hip")
+_HIP_STANCE_IDS = "_hip_stance_ids"
+
+
+def _hip_stance_angles(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Hip angles in ``fl, fr, bl, br`` order, shape ``(num_envs, 4)``."""
+  asset: Entity = env.scene[asset_cfg.name]
+  joint_ids = getattr(env, _HIP_STANCE_IDS, None)
+  if not isinstance(joint_ids, torch.Tensor):
+    found, names = asset.find_joints(_HIP_STANCE_NAMES, preserve_order=True)
+    if tuple(names) != _HIP_STANCE_NAMES:
+      raise ValueError(f"Hip stance joints resolved to {names}, not {_HIP_STANCE_NAMES}.")
+    joint_ids = torch.tensor(found, device=env.device, dtype=torch.long)
+    setattr(env, _HIP_STANCE_IDS, joint_ids)
+  return asset.data.joint_pos[:, joint_ids]
+
+
+def _hip_inward(angles: torch.Tensor) -> torch.Tensor:
+  """Mean squared tuck. Front inward is positive; rear inward is negative."""
+  front = torch.relu(angles[:, 0:2])
+  rear = torch.relu(-angles[:, 2:4])
+  tucked = torch.cat((front, rear), dim=-1)
+  return torch.mean(torch.square(tucked), dim=-1)
+
+
+def _hip_left_right(angles: torch.Tensor) -> torch.Tensor:
+  """Mean squared left-right split for the front pair and the rear pair."""
+  front = torch.square(angles[:, 0] - angles[:, 1])
+  rear = torch.square(angles[:, 2] - angles[:, 3])
+  return 0.5 * (front + rear)
+
+
+def _actuated_effort(asset: Entity) -> tuple[torch.Tensor, torch.Tensor]:
+  """Joint-space actuator force and velocity for hips, knees, and wheels."""
+  joint_ids, _names = asset.find_joints(_ACTUATED_JOINT_PATTERNS)
+  return (
+    asset.data.qfrc_actuator[:, joint_ids],
+    asset.data.joint_vel[:, joint_ids],
+  )
+
+
+def _transport_denominator(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Mass times gravity times the floored commanded planar speed."""
+  asset: Entity = env.scene[asset_cfg.name]
+  command = env.command_manager.get_command(command_name)
+  assert command is not None, f"Command '{command_name}' not found."
+  speed = torch.linalg.vector_norm(command[:, :2], dim=-1)
+  speed = torch.clamp(speed, min=_COT_SPEED_FLOOR_MPS)
+  return _robot_mass(env, asset) * _GRAVITY_MPS2 * speed
+
+
+def _robot_mass(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
+  """Current total mass of the robot, summed over its bodies."""
+  masses = env.sim.model.body_mass[:, asset.indexing.body_ids]
+  return masses.sum(dim=-1)
+
+
+def _wheel_tangential_slip(asset: Entity) -> torch.Tensor:
+  """``|omega * R - v_body_x|`` for each axle.
+
+  Every axle uses the same sign. Positive rate is the forward command on
+  both sides, so the residual is not flipped per wheel.
+  """
+  joint_ids, _names = asset.find_joints(_WHEEL_JOINT_PATTERN)
+  omega = asset.data.joint_vel[:, joint_ids]
+  forward = asset.data.root_link_lin_vel_b[:, :1]
+  return (omega * _WHEEL_RADIUS_M - forward).abs()
+
+
+def _wheel_contact_mask(
+  env: ManagerBasedRlEnv,
+  slip: torch.Tensor,
+  contact_attr: str,
+) -> torch.Tensor | None:
+  """Per-wheel contact, or None when every wheel should count.
+
+  A missing attribute or an unexpected shape keeps every wheel. The mask
+  is moved onto the slip device.
+  """
+  flag = getattr(env, contact_attr, None)
+  if not isinstance(flag, torch.Tensor):
+    return None
+  flag = flag.to(device=slip.device)
+  if flag.shape == slip.shape:
+    return flag > 0
+  if flag.ndim == 1 and flag.shape[0] == slip.shape[0]:
+    return (flag > 0).unsqueeze(-1).expand_as(slip)
+  return None
+
+
+def _masked_slip(slip: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+  """Mean slip over contacting wheels. No contact returns 0."""
+  counted = torch.where(mask, slip, torch.zeros_like(slip))
+  count = mask.sum(dim=-1)
+  mean = counted.sum(dim=-1) / count.clamp(min=1).to(dtype=slip.dtype)
+  return torch.where(count > 0, mean, torch.zeros_like(mean))
