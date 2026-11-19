@@ -5,8 +5,9 @@ Exits non-zero when a knot or a listed row height is wrong.
 
 from __future__ import annotations
 
+from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.tasks.velocity.mdp.speed_bump import bump_height
-from walter_rl.tasks.velocity.mdp.teacher_schedule import cot_weight
+from walter_rl.tasks.velocity.mdp.teacher_schedule import STEPS_PER_ITER, cot_weight
 
 _COT_KNOTS = ((0, 0.0), (1500, 0.05), (3000, 0.1))
 _BUMP_ROWS = {
@@ -22,6 +23,11 @@ _HEIGHT_TOLERANCE_M = 1.0e-6
 
 def main() -> None:
   """Assert the schedule knots and bump heights, then print one pass line."""
+  ppo_steps = privileged_teacher_ppo_runner_cfg(max_iterations=1)["num_steps_per_env"]
+  if ppo_steps != STEPS_PER_ITER:
+    raise SystemExit(
+      f"PPO num_steps_per_env is {ppo_steps}, expected STEPS_PER_ITER={STEPS_PER_ITER}."
+    )
   for iteration, weight in _COT_KNOTS:
     actual = cot_weight(iteration)
     if actual != weight:

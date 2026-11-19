@@ -13,12 +13,14 @@ Iteration 3000 is the first step of phase D, so the weight is ``0.1``.
 
 from __future__ import annotations
 
-STEPS_PER_ITER = 24
+# Must match ``privileged_teacher_ppo_runner_cfg`` ``num_steps_per_env``.
+# Ten steps at the 10 Hz teacher rate is one second of rollout per update.
+STEPS_PER_ITER = 10
 PHASE_A_END = 300
 PHASE_B_END = 1500
 PHASE_C_END = 3000
-COT_MID = 0.05
-COT_FINAL = 0.1
+COT_MID = 0.1
+COT_FINAL = 0.25
 
 __all__ = [
   "COT_FINAL",

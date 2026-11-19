@@ -505,15 +505,35 @@ def footprint_downhill_tumble(
 def torso_contact_flag(
   env: ManagerBasedRlEnv,
   sensor_name: str = "torso_ground_touch",
+  force_ref: float = 25.0,
 ) -> torch.Tensor:
-  """1 when the belly touched during this policy step, else 0."""
+  """Torso contact penalty in ``[0, 1]`` from peak force.
+
+  ``min(1, (F / force_ref)²)``. Light touches stay small; at ``F >= force_ref``
+  the magnitude is capped so the term cannot dominate training. The peak is over
+  bump geoms and physics substeps in the policy step. The reward weight supplies
+  the sign.
+  """
   sensor: ContactSensor = env.scene[sensor_name]
+  force = _peak_torso_contact_force(sensor)
+  normalized = force / force_ref
+  return torch.clamp(torch.square(normalized), max=1.0)
+
+
+def _peak_torso_contact_force(sensor: ContactSensor) -> torch.Tensor:
+  """Largest net contact-force magnitude on the torso sensor this step, in N."""
   data = sensor.data
   if data.force_history is not None:
     magnitude = torch.linalg.vector_norm(data.force_history, dim=-1)
-    return (magnitude > _TORSO_TOUCH_N).any(dim=-1).any(dim=-1).float()
+    return magnitude.amax(dim=(1, 2))
+  if data.force is not None:
+    magnitude = torch.linalg.vector_norm(data.force, dim=-1)
+    return magnitude.amax(dim=1)
   assert data.found is not None
-  return torch.any(data.found > 0, dim=-1).float()
+  touching = data.found > 0
+  if not touching.any():
+    return torch.zeros(touching.shape[0], device=touching.device, dtype=torch.float32)
+  return touching.any(dim=-1).float() * _TORSO_TOUCH_N
 
 
 def footprint_height_profile(
@@ -1274,7 +1294,33 @@ def track_ride_height(
   ride = command[:, 3].clamp(0.0, 1.0)
   low, high = height_range
   target = low + ride * (high - low)
+  return _ride_height_kernel(
+    _torso_clearance(env, sensor_name, asset_cfg), target, std
+  )
+
+
+def nominal_ride_height(
+  env: ManagerBasedRlEnv,
+  std: float,
+  target_height: float,
+  sensor_name: str | None = None,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Reward the zero-hinge stance. The kernel is 1 at ``target_height``.
+
+  That height is the torso origin with the hips straight down and the wheels
+  horizontal: wheel radius plus the leg drop. The twist command is not read.
+  """
   clearance = _torso_clearance(env, sensor_name, asset_cfg)
+  return _ride_height_kernel(clearance, target_height, std)
+
+
+def _ride_height_kernel(
+  clearance: torch.Tensor,
+  target: float | torch.Tensor,
+  std: float,
+) -> torch.Tensor:
+  """Gaussian on torso clearance error. Perfect match returns 1."""
   return torch.exp(-torch.square(clearance - target) / std**2)
 
 

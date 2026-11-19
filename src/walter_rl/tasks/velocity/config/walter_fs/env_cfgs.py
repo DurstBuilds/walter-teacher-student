@@ -119,6 +119,7 @@ from walter_rl.tasks.velocity.mdp import (
   wheel_slip,
   track_lin_vel_xy,
   wrap_terrain_levels,
+  nominal_ride_height,
   track_ride_height,
   limb_torque_l2,
   wheel_wheel_collision,
@@ -135,18 +136,21 @@ from walter_rl.tasks.velocity.mdp import (
 
 # Privileged 16-D teacher (--teacher training).
 TEACHER_FORWARD_TRACK_WEIGHT = 2.0
-TEACHER_YAW_TRACK_WEIGHT = 1.0
+TEACHER_YAW_TRACK_WEIGHT = 1.5
 TEACHER_UPRIGHT_WEIGHT = -1.0  # 1 + g_z is 0 level, 1 on the side.
 TEACHER_WHEEL_CONTACT_WEIGHT = 1.5  # Eight of eight wheels on ground → full weight.
-TEACHER_ACTION_RATE_WEIGHT = -0.05
+TEACHER_ACTION_RATE_WEIGHT = -0.1
 TEACHER_LIMB_TORQUE_WEIGHT = -1.0e-4
 TEACHER_ROLL_PITCH_WEIGHT = -0.01
-TEACHER_TORSO_CONTACT_WEIGHT = -1.0
+# Raw term is ``min(1, (F/25)²)``; weight scales the capped penalty.
+TEACHER_TORSO_CONTACT_WEIGHT = -0.5
+TEACHER_TORSO_CONTACT_FORCE_REF_N = 25.0
 TEACHER_SLIP_WEIGHT = -0.5
 TEACHER_HIP_STANCE_WEIGHT = -0.5
-TEACHER_BODY_ROLL_WEIGHT = -0.5
+TEACHER_BODY_ROLL_WEIGHT = -2.0
 TEACHER_WHEEL_COLLISION_WEIGHT = -1.0
 TEACHER_COT_WEIGHT = 0.0  # Scheduled via curriculum; base registration weight.
+TEACHER_RIDE_HEIGHT_WEIGHT = 0.2
 
 # 17-D student (TeacherStudentEnv) and shared simple velocity rewards.
 FORWARD_TRACK_WEIGHT = 2.0  # Body-x speed vs command.
@@ -742,23 +746,21 @@ def _terrain_scan_sensor() -> RayCastSensorCfg:
   )
 
 
-# Cube root of a unit uniform draw. Its mean is 3/4, so forward speed
-# averages 0.25 + 0.75 = 1 m/s.
-_TRAIN_LIN_VEL_X = (0.25, 1.25)
+# Cube root of a unit uniform draw on [-1, 1] m/s body-frame forward.
+_TRAIN_LIN_VEL_X = (-1.0, 1.0)
 _TRAIN_LIN_VEL_X_POWER = 1.0 / 3.0
-# Uniform yaw rate, rad/s. Three quarters of resamples are forced to zero.
+# Uniform yaw rate, rad/s. One quarter of resamples are forced to zero.
 _TRAIN_ANG_VEL_Z = (-1.0, 1.0)
-_TRAIN_ZERO_YAW_PROB = 0.75
-_TRAIN_STANDING_PROB = 0.05
+_TRAIN_ZERO_YAW_PROB = 0.25
+_TRAIN_STANDING_PROB = 0.15
 
 
 def _configure_simple_commands(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Sample body-frame forward speed, and a yaw rate on one quarter of draws.
+  """Sample body-frame forward speed, and a yaw rate on three quarters of draws.
 
-  Forward speed is drawn from 0.25–1.25 m/s with a cube-root bias, so the
-  average draw is 1 m/s. Yaw rate is uniform on ±1 rad/s, then set to zero
-  on 75% of resamples. Five percent of resamples are a full stop, which
-  also zeros yaw.
+  Forward speed is drawn from -1 to 1 m/s with a cube-root bias. Yaw rate
+  is uniform on ±1 rad/s, then set to zero on 25% of resamples. Fifteen
+  percent of resamples are a full stop, which also zeros yaw.
   """
   twist = cfg.commands["twist"]
   assert isinstance(twist, UniformVelocityCommandCfg)
@@ -1328,6 +1330,8 @@ _TEACHER_MASS_SCALE = (0.8, 1.2)
 _TEACHER_EFFORT_SCALE = (0.8, 1.2)
 _COMMAND_DELAY_LAGS = (0, 4)
 _TORQUE_NOISE = 0.01
+# Policy rate for the privileged teacher. Physics timestep stays 5 ms.
+_TEACHER_CONTROL_HZ = 10
 
 
 def walter_fs_privileged_teacher_env_cfg(
@@ -1342,6 +1346,7 @@ def walter_fs_privileged_teacher_env_cfg(
   ``--task`` and keeps the default.
   """
   cfg = walter_fs_rough_env_cfg(play=False)
+  _set_teacher_control_rate(cfg)
   _configure_simple_commands(cfg)
   from walter_rl.control.full_body_pd.env import _add_waist_lock
   from walter_rl.control.full_body_pd.gains import default_gains
@@ -1358,6 +1363,8 @@ def walter_fs_privileged_teacher_env_cfg(
   _install_teacher_rewards(cfg)
   _install_teacher_events(cfg)
   _install_teacher_curriculum(cfg)
+  # A belly or head bump is a reward penalty. It does not end the episode.
+  cfg.terminations.pop("torso_contact", None)
   if play:
     _apply_teacher_play(cfg)
   if task == "course":
@@ -1396,6 +1403,21 @@ def _install_scene_terrain(
   source = _terrain_scene_cfg(task, play=play)
   assert source.scene.terrain is not None
   cfg.scene.terrain = source.scene.terrain
+
+
+def _set_teacher_control_rate(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Run the privileged teacher at 10 Hz. Physics stays at the scene timestep.
+
+  Decimation is the number of 5 ms steps inside one policy step. Other
+  scenes keep the 50 Hz default from ``make_velocity_env_cfg``.
+  """
+  physics_dt = cfg.sim.mujoco.timestep
+  decimation = int(round(1.0 / (_TEACHER_CONTROL_HZ * physics_dt)))
+  if decimation < 1 or abs(decimation * physics_dt - 1.0 / _TEACHER_CONTROL_HZ) > 1e-9:
+    raise ValueError(
+      f"Physics dt {physics_dt} does not divide a {_TEACHER_CONTROL_HZ} Hz step."
+    )
+  cfg.decimation = decimation
 
 
 def _install_teacher_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
@@ -1458,6 +1480,7 @@ def _install_teacher_sensors(cfg: ManagerBasedRlEnvCfg) -> None:
   """Wheel-ground contacts plus one forward height scan. No split 8x8 grids."""
   cfg.scene.sensors = (
     _torso_ground_sensor(),
+    _body_height_scan(),
     *_wheel_pair_sensors(),
     *_wheel_ground_sensors(),
     _privileged_height_scan(),
@@ -1648,6 +1671,16 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
       weight=TEACHER_YAW_TRACK_WEIGHT,
       params={"command_name": "twist", "std": _ANG_VEL_STD},
     ),
+    "nominal_ride_height": RewardTermCfg(
+      func=nominal_ride_height,
+      weight=TEACHER_RIDE_HEIGHT_WEIGHT,
+      params={
+        "std": 0.05,
+        "target_height": RIDE_HEIGHT_MAX,
+        "sensor_name": "body_height_scan",
+        "asset_cfg": robot,
+      },
+    ),
     "upright": RewardTermCfg(
       func=orientation_error,
       weight=TEACHER_UPRIGHT_WEIGHT,
@@ -1686,7 +1719,10 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
     "torso_contact": RewardTermCfg(
       func=torso_contact_flag,
       weight=TEACHER_TORSO_CONTACT_WEIGHT,
-      params={"sensor_name": "torso_ground_touch"},
+      params={
+        "sensor_name": "torso_ground_touch",
+        "force_ref": TEACHER_TORSO_CONTACT_FORCE_REF_N,
+      },
     ),
     "wheel_slip": RewardTermCfg(
       func=wheel_slip_in_contact,

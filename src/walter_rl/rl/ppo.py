@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from walter_rl.tasks.velocity.mdp.teacher_schedule import STEPS_PER_ITER
+
 _ACTOR_HIDDEN = (512, 256, 128)
 _TEACHER_STEPS = 64
 _TEACHER_ENTROPY = 0.005
@@ -149,10 +151,14 @@ def _distribution_cfg(distribution: str) -> dict:
   raise ValueError(f"Unknown action distribution: {distribution}")
 
 
-_PRIVILEGED_TEACHER_STEPS = 24
 _PRIVILEGED_ACTOR_CLASS = "walter_rl.rl.privileged_actor:PrivilegedTeacherModel"
 _PRIVILEGED_LATENT_DIM = 32
 _PRIVILEGED_ENCODER_HIDDEN = (256, 128)
+# Control moved from 50 Hz to 10 Hz. Lower the per-step discount so one
+# second of simulated time still matches gamma 0.99 and GAE lambda 0.95.
+_CONTROL_DT_RATIO = 5
+_PRIVILEGED_GAMMA = 0.99**_CONTROL_DT_RATIO
+_PRIVILEGED_LAM = 0.95**_CONTROL_DT_RATIO
 
 
 def privileged_teacher_ppo_runner_cfg(
@@ -165,7 +171,10 @@ def privileged_teacher_ppo_runner_cfg(
   """PPO config for the privileged teacher.
 
   Same optimizer, entropy, and Gaussian settings as ``walter_ppo_runner_cfg``.
-  The rollout is 24 steps. The actor encodes ``privileged`` to a 32-D latent.
+  Rollout length is :data:`~walter_rl.tasks.velocity.mdp.teacher_schedule.STEPS_PER_ITER`
+  env steps (1 s at 10 Hz) so the column gate and COT schedule track PPO
+  iterations. Discount and GAE lambda are the 50 Hz values raised to the
+  fifth power. The actor encodes ``privileged`` to a 32-D latent.
   The critic stays ``MLPModel`` on ``proprio_clean`` plus the raw privileged
   vector. ``rnd_cfg`` and ``symmetry_cfg`` stay unset.
   """
@@ -176,10 +185,12 @@ def privileged_teacher_ppo_runner_cfg(
     clip_actions=clip_actions,
     hidden_dims=_ACTOR_HIDDEN,
     critic_hidden_dims=_ACTOR_HIDDEN,
-    num_steps_per_env=_PRIVILEGED_TEACHER_STEPS,
+    num_steps_per_env=STEPS_PER_ITER,
     entropy_coef=_TEACHER_ENTROPY,
     distribution="gaussian",
   )
+  cfg["algorithm"]["gamma"] = _PRIVILEGED_GAMMA
+  cfg["algorithm"]["lam"] = _PRIVILEGED_LAM
   cfg["obs_groups"] = {
     "actor": ["proprio", "privileged"],
     "critic": ["proprio_clean", "privileged"],

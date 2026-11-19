@@ -16,7 +16,7 @@ How an MJCF file becomes a joint torque is in [`SIMULATION.md`](SIMULATION.md). 
 
 ### Key Features
 
-- Privileged teacher (`--teacher`) at 50 Hz. Plant action is hip position, relative knee position, and wheel velocity. Actor MLP 512/256/128 with a privileged encoder 256/128 → 32. Critic MLP 512/256/128. Gaussian actor, 24 steps per environment per update (0.48 s).
+- Privileged teacher (`--teacher`) at 10 Hz. Plant action is hip position, relative knee position, and wheel velocity. Actor MLP 512/256/128 with a privileged encoder 256/128 → 32. Critic MLP 512/256/128. Gaussian actor, 10 steps per environment per update (1 s). Discount `0.99**5` and GAE lambda `0.95**5`.
 - Curriculum grid of eight terrains and ten rows, 8 m tiles, spawn on row 0. Speed-bump rows run from `0.2 R` to `2.5 R` with wheel radius `R = 0.11` m. Stair columns use 0.06–0.22 m steps. Bump columns promote only after the body passes a bump center.
 - Phase schedule in `teacher_schedule.py`. Phase A is iterations `[0, 300)`: cost-of-transport weight 0, resets locked to flat and wave. Phase B is `[300, 1500)`: weight ramps 0 → 0.05 and columns unlock at 300. Phase C is `[1500, 3000)`: weight ramps 0.05 → 0.1. Phase D holds 0.1 from iteration 3000.
 - Domain randomization on the teacher: wheel friction `[0.4, 1.2]`, back-torso mass scale `[0.8, 1.2]`, motor effort scale `[0.8, 1.2]`, and actuator command lag of 0–4 steps.
@@ -181,11 +181,11 @@ There is no `.env` file. Behavior comes from CLI flags, `gains.py`, and two envi
 | `--log-root` | `logs/rsl_rl` | Directory for new runs. |
 | `--resume` | none | Checkpoint file. Weights, optimizer, and the iteration counter are restored. A privileged resume also writes the schedule for that iteration and may restore height-scan settings via `apply_checkpoint_height_scan`. |
 
-PPO settings live in `src/walter_rl/rl/ppo.py`. The privileged teacher uses 24 steps per environment, entropy coefficient `0.005`, a Gaussian actor, actor and critic widths `(512, 256, 128)`, and `PrivilegedTeacherModel` (`latent_dim` 32, encoder `(256, 128)`). The 17-D student config (`teacher_ppo_runner_cfg`) uses 64 steps, the same entropy, and the narrower actor `(256, 128, 64)` with critic `(512, 256, 128)`. The state-machine runner uses 24 steps at 10 Hz, entropy `0.003`, and a Beta actor on `[-1, 1]`. All three use 5 epochs, 4 minibatches, adaptive Adam at `1e-3`, discount `0.99`, GAE `0.95`, and clip `0.2`. The logger is TensorBoard.
+PPO settings live in `src/walter_rl/rl/ppo.py`. The privileged teacher uses 10 steps per environment (`STEPS_PER_ITER` in `teacher_schedule.py`, 1 s at 10 Hz), entropy coefficient `0.005`, discount `0.99**5` (about 0.951), GAE lambda `0.95**5` (about 0.774), a Gaussian actor, actor and critic widths `(512, 256, 128)`, and `PrivilegedTeacherModel` (`latent_dim` 32, encoder `(256, 128)`). The 17-D student config (`teacher_ppo_runner_cfg`) uses 64 steps, the same entropy, discount `0.99`, GAE `0.95`, and the narrower actor `(256, 128, 64)` with critic `(512, 256, 128)`. The state-machine runner uses 24 steps at 10 Hz, entropy `0.003`, discount `0.99`, GAE `0.95`, and a Beta actor on `[-1, 1]`. All three use 5 epochs, 4 minibatches, adaptive Adam at `1e-3`, and clip `0.2`. The logger is TensorBoard.
 
 #### Privileged teacher
 
-`walter_fs_privileged_teacher_env_cfg` builds the scene. Physics is 5 ms with decimation 4, so the policy runs at 50 Hz. The waist is welded. Knees stay on the relative position action from `_configure_actions`.
+`walter_fs_privileged_teacher_env_cfg` builds the scene. Physics is 5 ms with decimation 20, so the policy runs at 10 Hz. The waist is welded. Knees are a velocity target; wheels are a velocity target.
 
 The actor observation group `proprio` is noisy. `proprio_clean` is the same terms without noise, for the critic. `privileged` is clean and is not shown to a deployed student:
 
@@ -360,7 +360,7 @@ walter-teacher-student/
 - **`src/walter_rl/rl/ppo.py`** — `privileged_teacher_ppo_runner_cfg`, `teacher_ppo_runner_cfg`, and `state_machine_ppo_runner_cfg`.
 - **`src/walter_rl/rl/checkpoint_kind.py`** — Path markers `walter_fs_privileged_teacher` and `walter_fs_teacher`.
 - **`src/walter_rl/rl/vecenv.py`** — rsl-rl 5.4 adapter. `TeacherStudentVecEnv` reports 17 actions. `StateMachineVecEnv` reports 2.
-- **`src/walter_rl/tasks/velocity/mdp/teacher_schedule.py`** — Phase bounds, `cot_weight`, and `terrain_columns_unlocked`. `STEPS_PER_ITER` is 24.
+- **`src/walter_rl/tasks/velocity/mdp/teacher_schedule.py`** — Phase bounds, `cot_weight`, and `terrain_columns_unlocked`. `STEPS_PER_ITER` is 10 and must match `privileged_teacher_ppo_runner_cfg`.
 - **`src/walter_rl/tasks/velocity/mdp/speed_bump.py`** — Round heightfield and square box speed bumps, with per-row heights and bump-center queries.
 - **`src/walter_rl/tasks/velocity/mdp/curriculums.py`** — Row promotion, the phase-A column gate, the COT weight write, and the bump-crossing gate.
 - **`src/walter_rl/tasks/velocity/config/walter_fs/env_cfgs.py`** — Scene, command, reward, and observation builders, including `walter_fs_privileged_teacher_env_cfg` and `walter_fs_teacher_env_cfg`.
