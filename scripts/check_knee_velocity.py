@@ -1,8 +1,8 @@
-"""Smoke test: locked wheels, knee velocity, and a continuous shin spin.
+"""Smoke test: knee sin pose, then a shared tumble spin.
 
-Builds one round speed bump, holds the wheels at a zero velocity target,
-and commands one knee at 6 rad/s. The knee angle must pass through more
-than one full turn without the position target walking in step-sized jumps.
+Builds one round speed bump. A zero knee command must target a horizontal
+wheel pair (absolute angle 0). A tumble action one unit above the threshold
+must spin every knee at the scale speed through more than one full turn.
 
 Run:
   uv run python scripts/check_knee_velocity.py
@@ -14,10 +14,13 @@ from dataclasses import replace
 
 import torch
 from mjlab.envs import ManagerBasedRlEnv
-from mjlab.envs.mdp.actions.actions import JointVelocityAction
 from mjlab.terrains import TerrainGeneratorCfg
+from mjlab.utils.lab_api.math import wrap_to_pi
 
 from walter_rl.assets.walter_fs.walter_constants import (
+  KNEE_POSE_STIFFNESS,
+  KNEE_TUMBLE_COAST_SPEED,
+  KNEE_TUMBLE_THRESHOLD,
   KNEE_VELOCITY_ACTION_SCALE,
   KNEE_VELOCITY_GAIN,
 )
@@ -25,13 +28,19 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   TEACHER_BUMP_HEIGHT_R,
   walter_fs_privileged_teacher_env_cfg,
 )
+from walter_rl.tasks.velocity.mdp.knee_actions import (
+  AbsoluteKneeSinAction,
+  KneeTumbleAction,
+  _crossed_command,
+  nearest_knee_target,
+)
 from walter_rl.tasks.velocity.mdp.speed_bump import HfSpeedBumpRoundCfg
-from walter_rl.tasks.velocity.mdp.wheel_lock import LockableWheelVelocityAction
+from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityAction
 
 _STEPS = 200
 _FULL_TURN = 2.0 * torch.pi
-_WHEEL_TARGET_EPS = 1e-4
-_POSITION_TARGET_EPS = 0.5
+_POSE_EPS = 1e-3
+_SPEED_EPS = 1e-3
 
 
 def main() -> None:
@@ -42,15 +51,19 @@ def main() -> None:
     env.reset()
     _print_command_summary(env)
     _assert_layout(env)
-    angle, position_target, wheel_target, wheel_z = _spin(env)
+    _assert_horizontal_pose(env)
+    _assert_forward_wheel_up(env)
+    _assert_hip_speed_feedforward(env)
+    _assert_coast(env)
+    angles, speeds = _spin(env)
+    _assert_spin(env, angles, speeds)
   finally:
     env.close()
-  _assert_spin(angle, position_target, wheel_target, wheel_z)
-  print("Knee velocity smoke test passed.")
+  print("Knee sin-pose and tumble smoke test passed.")
 
 
 def _smoke_cfg():
-  """One bump tile, wheels eligible to lock, and no fall reset."""
+  """One bump tile and no fall reset."""
   cfg = walter_fs_privileged_teacher_env_cfg(play=False)
   cfg.scene.num_envs = 1
   cfg.seed = 0
@@ -95,42 +108,42 @@ def _clear_delay(cfg) -> None:
 
 
 def _print_command_summary(env: ManagerBasedRlEnv) -> None:
-  """Print joint, command type, tracker, and limit for the 16-D plant."""
+  """Print the 11-D teacher action layout."""
   print("joint -> command -> tracker -> limits")
   print(
     "hip [0:4] -> position -> position PD -> scale ±70 deg, offset at the default pose"
   )
   print(
-    "knee [4:8] -> velocity -> velocity PD "
-    f"(stiffness 0, damping {KNEE_VELOCITY_GAIN:g}) -> "
-    f"scale {KNEE_VELOCITY_ACTION_SCALE:g} rad/s, no angle wrap"
+    "knee [4:8] -> -sin(world shin) in [0, 1]; fl and br axes are -Y -> position PD "
+    f"(stiffness {KNEE_POSE_STIFFNESS:g}, damping {KNEE_VELOCITY_GAIN:g})"
   )
   print(
-    "wheel [8:16] -> velocity -> velocity PD (gain 15) -> "
-    "scale 30 rad/s; zero target while wheels_locked on a bump"
+    f"knee tumble [8] -> shared speed when raw > {KNEE_TUMBLE_THRESHOLD:g}, "
+    f"then {KNEE_TUMBLE_COAST_SPEED:g} rad/s until hip + knee crosses the command or command + 180° -> "
+    f"(raw - {KNEE_TUMBLE_THRESHOLD:g}) * {KNEE_VELOCITY_ACTION_SCALE:g} rad/s"
   )
   print(
-    f"wheels_locked={bool(env.wheels_locked[0].item())} "
-    f"bump_phase={int(env.bump_phase[0].item())} "
-    f"bump_height_R={float(env.bump_height_R[0].item()):.2f}"
+    "wheel [9:11] -> one left and one right velocity -> velocity PD (gain 15) -> "
+    "scale 30 rad/s, broadcast to four axles each"
   )
 
 
 def _assert_layout(env: ManagerBasedRlEnv) -> None:
-  """Require a velocity knee, a braked wheel, and a locked bump tile."""
+  """Require a sin knee, a tumble term, and side-coupled wheels."""
+  if env.action_manager.total_action_dim != 11:
+    raise SystemExit(f"Action dim is {env.action_manager.total_action_dim}, expected 11.")
   knee = env.action_manager.get_term("knee_pos")
+  tumble = env.action_manager.get_term("knee_tumble")
   wheel = env.action_manager.get_term("wheel_vel")
-  if not isinstance(knee, JointVelocityAction):
-    raise SystemExit(f"Knee action is {type(knee).__name__}, not velocity.")
-  if not isinstance(wheel, LockableWheelVelocityAction):
+  if not isinstance(knee, AbsoluteKneeSinAction):
+    raise SystemExit(f"Knee action is {type(knee).__name__}.")
+  if not isinstance(tumble, KneeTumbleAction):
+    raise SystemExit(f"Tumble action is {type(tumble).__name__}.")
+  if not isinstance(wheel, SideCoupledWheelVelocityAction):
     raise SystemExit(f"Wheel action is {type(wheel).__name__}.")
   stiffness, damping = _knee_gains(env)
-  if stiffness != 0.0 or damping != KNEE_VELOCITY_GAIN:
+  if stiffness != KNEE_POSE_STIFFNESS or damping != KNEE_VELOCITY_GAIN:
     raise SystemExit(f"Knee servo is stiffness {stiffness}, damping {damping}.")
-  if not bool(env.wheels_locked[0].item()):
-    raise SystemExit("Expected wheels_locked on the bump tile.")
-  if abs(float(env.bump_height_R[0].item()) - TEACHER_BUMP_HEIGHT_R[0]) > 1e-6:
-    raise SystemExit(f"bump_height_R is {float(env.bump_height_R[0].item())}.")
 
 
 def _knee_gains(env: ManagerBasedRlEnv) -> tuple[float, float]:
@@ -142,89 +155,153 @@ def _knee_gains(env: ManagerBasedRlEnv) -> tuple[float, float]:
   raise SystemExit("No knee actuator found.")
 
 
-def _spin(
-  env: ManagerBasedRlEnv,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-  """Hold one knee at +6 rad/s and every wheel command at +1."""
+def _assert_horizontal_pose(env: ManagerBasedRlEnv) -> None:
+  """A zero knee command targets absolute angle 0 on every knee."""
   action = torch.zeros(1, env.action_manager.total_action_dim, device=env.device)
-  action[0, 4] = 1.0
-  action[0, 8:] = 1.0
-  knee_id = _first_knee_id(env)
-  wheel_ids = _wheel_ids(env)
+  env.step(action)
+  knee = env.action_manager.get_term("knee_pos")
+  robot = env.scene["robot"]
+  hip = robot.data.joint_pos[0, knee._hip_ids]
+  target = robot.data.joint_pos_target[0, knee._target_ids]
+  absolute = wrap_to_pi(hip + knee._axis_signs * target)
+  error = float(absolute.abs().max())
+  print(f"max |hip + knee target| {error:.4f} rad")
+  if error > _POSE_EPS:
+    raise SystemExit(f"Horizontal pose missed by {error:.4f} rad.")
+
+
+def _assert_forward_wheel_up(env: ManagerBasedRlEnv) -> None:
+  """A full command lifts the forward wheel. Reversed axes use a positive joint angle."""
+  action = torch.zeros(1, env.action_manager.total_action_dim, device=env.device)
+  action[0, 4:8] = 1.0
+  env.step(action)
+  knee = env.action_manager.get_term("knee_pos")
+  robot = env.scene["robot"]
+  hip = robot.data.joint_pos[0, knee._hip_ids]
+  target = robot.data.joint_pos_target[0, knee._target_ids]
+  absolute = wrap_to_pi(hip + knee._axis_signs * target)
+  error = float((absolute + 0.5 * torch.pi).abs().max())
+  print(f"max |world shin target + π/2| {error:.4f} rad")
+  if error > _POSE_EPS:
+    raise SystemExit(f"Forward-wheel-up pose missed by {error:.4f} rad.")
+  want = knee._axis_signs * (-0.5 * torch.pi - hip)
+  joint = float(wrap_to_pi(target - want).abs().max())
+  if joint > _POSE_EPS:
+    raise SystemExit(f"Knee joint target missed the reversed axis: {target.tolist()}.")
+  if error > _POSE_EPS:
+    raise SystemExit(f"Signed wheel-up pose missed by {error:.4f} rad.")
+
+
+def _assert_hip_speed_feedforward(env: ManagerBasedRlEnv) -> None:
+  """Knee speed target must cancel the live hip speed."""
+  action = torch.zeros(1, env.action_manager.total_action_dim, device=env.device)
+  action[0, :4] = 1.0
+  for _ in range(10):
+    env.step(action)
+  knee = env.action_manager.get_term("knee_pos")
+  knee.apply_actions()
+  robot = env.scene["robot"]
+  hip_vel = robot.data.joint_vel[0, knee._hip_ids]
+  knee_cmd = robot.data.joint_vel_target[0, knee._target_ids]
+  mismatch = float((knee_cmd + knee._axis_signs * hip_vel).abs().max())
+  print(f"max |knee speed target + axis * hip speed| {mismatch:.4e} rad/s")
+  if mismatch > _SPEED_EPS:
+    raise SystemExit(f"Knee speed target lagged the hip by {mismatch:.4e} rad/s.")
+  if float(hip_vel.abs().max()) < 0.05:
+    raise SystemExit("Hips did not move, so the feedforward was not exercised.")
+
+
+def _assert_coast(env: ManagerBasedRlEnv) -> None:
+  """Below the threshold, keep +coast rad/s until the shin crosses the command."""
+  tumble = env.action_manager.get_term("knee_tumble")
+  knee = env.action_manager.get_term("knee_pos")
+  action = torch.zeros(1, env.action_manager.total_action_dim, device=env.device)
+  action[0, 8] = KNEE_TUMBLE_THRESHOLD
+  env.step(action)
+  if bool(tumble._engaged[0]):
+    raise SystemExit("Tumble engaged at the threshold.")
+  action[0, 8] = KNEE_TUMBLE_THRESHOLD + 1.0
+  for _ in range(40):
+    env.step(action)
+  if not bool(tumble._fast[0]):
+    raise SystemExit("Tumble did not engage one unit above the threshold.")
+  _assert_speed(env, knee, KNEE_VELOCITY_ACTION_SCALE)
+  action[0, 8] = 0.0
+  env.step(action)
+  if not bool(tumble._coasting[0].any()):
+    raise SystemExit("Knees did not coast after the tumble action fell through 2.")
+  _assert_coasting_speed(env, tumble, knee)
+  _assert_cross_rule()
+
+
+def _assert_cross_rule() -> None:
+  """Forward steps through the command and command + 180° end the coast."""
+  prev = torch.tensor([-0.55, 0.2, 2.59, -2.69])
+  shin = torch.tensor([-0.45, 0.4, 2.69, 2.59])
+  target = torch.full((4,), -0.5)
+  have = torch.ones(4, dtype=torch.bool)
+  coast = torch.ones(4, dtype=torch.bool)
+  crossed = _crossed_command(prev, shin, target, have, coast)
+  if crossed.tolist() != [True, False, True, False]:
+    raise SystemExit(f"Command crossing was {crossed.tolist()}.")
+  hip = torch.zeros(2)
+  cmd = torch.zeros(2)
+  current = torch.tensor([0.0, torch.pi])
+  target = nearest_knee_target(cmd, hip, current)
+  held = wrap_to_pi(target - current)
+  if float(held.abs().max()) > _POSE_EPS:
+    raise SystemExit(f"Sine pose moved off a sine zero by {held.tolist()}.")
+
+
+def _assert_coasting_speed(env: ManagerBasedRlEnv, tumble, knee) -> None:
+  """Knees still finishing the turn hold the forward coast speed."""
+  coasting = tumble._coasting[0]
+  if not bool(coasting.any()):
+    return
+  speed = env.scene["robot"].data.joint_vel_target[0, knee._target_ids]
+  want = tumble._axis_signs * KNEE_TUMBLE_COAST_SPEED
+  error = float((speed[coasting] - want[coasting]).abs().max())
+  if error > _SPEED_EPS:
+    raise SystemExit(
+      f"Coasting knee speed {speed.tolist()} was not {KNEE_TUMBLE_COAST_SPEED:g} rad/s."
+    )
+
+
+def _assert_speed(env: ManagerBasedRlEnv, knee, expected: float) -> None:
+  """Require every knee velocity target to match the signed tumble speed."""
+  speed = env.scene["robot"].data.joint_vel_target[0, knee._target_ids]
+  want = knee._axis_signs * expected
+  if float((speed - want).abs().max()) > _SPEED_EPS:
+    raise SystemExit(f"Knee speed target {speed.tolist()} was not {want.tolist()}.")
+
+
+def _spin(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
+  """Hold tumble one unit above the threshold and record every knee."""
+  action = torch.zeros(1, env.action_manager.total_action_dim, device=env.device)
+  action[0, 8] = KNEE_TUMBLE_THRESHOLD + 1.0
+  knee = env.action_manager.get_term("knee_pos")
   angles = []
-  targets = []
-  wheel_targets = []
-  wheel_z = []
+  speeds = []
   for _ in range(_STEPS):
     env.step(action)
     robot = env.scene["robot"]
-    angles.append(robot.data.joint_pos[0, knee_id].detach())
-    targets.append(robot.data.joint_pos_target[0, knee_id].detach())
-    wheel_targets.append(robot.data.joint_vel_target[0, wheel_ids].detach())
-    wheel_z.append(_wheel_heights(env))
-  return (
-    torch.stack(angles),
-    torch.stack(targets),
-    torch.stack(wheel_targets),
-    torch.stack(wheel_z),
-  )
+    angles.append(robot.data.joint_pos[0, knee._target_ids].detach())
+    speeds.append(robot.data.joint_vel_target[0, knee._target_ids].detach())
+  return torch.stack(angles), torch.stack(speeds)
 
 
-def _first_knee_id(env: ManagerBasedRlEnv) -> int:
-  """Joint index of the first knee action column."""
-  name = env.action_manager.get_term("knee_pos").target_names[0]
-  ids, _ = env.scene["robot"].find_joints((name,), preserve_order=True)
-  return int(ids[0])
-
-
-def _wheel_ids(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Joint indices of the eight wheel axles."""
-  ids, _ = env.scene["robot"].find_joints((r".*_axle[12]",), preserve_order=True)
-  return torch.tensor(ids, device=env.device, dtype=torch.long)
-
-
-def _wheel_heights(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """World z of the eight wheel bodies."""
-  robot = env.scene["robot"]
-  ids, _ = robot.find_bodies((r".*_wheel[12]",), preserve_order=True)
-  return robot.data.body_link_pos_w[0, ids, 2].detach()
-
-
-def _assert_spin(
-  angle: torch.Tensor,
-  position_target: torch.Tensor,
-  wheel_target: torch.Tensor,
-  wheel_z: torch.Tensor,
-) -> None:
-  """Require a full turn, a still position target, and braked wheels."""
-  traveled = float(angle[-1] - angle[0])
-  print(
-    f"knee angle {float(angle[0]):.3f} -> {float(angle[-1]):.3f} rad "
-    f"(delta {traveled:.3f})"
-  )
-  print(
-    f"knee position target {float(position_target[0]):.3f} -> "
-    f"{float(position_target[-1]):.3f} rad"
-  )
-  print(f"max |wheel velocity target| {float(wheel_target.abs().max()):.3e} rad/s")
-  print(
-    f"wheel z {float(wheel_z.min()):.3f} .. {float(wheel_z.max()):.3f} m"
-  )
-  if traveled <= float(_FULL_TURN):
-    raise SystemExit(f"Knee only wound {traveled:.3f} rad, need more than 2π.")
-  jump = float((angle[1:] - angle[:-1]).min())
-  if jump < -1.0:
-    raise SystemExit(f"Knee angle jumped by {jump:.3f} rad.")
-  target_drift = float((position_target - position_target[0]).abs().max())
-  if target_drift > _POSITION_TARGET_EPS:
-    raise SystemExit(
-      f"Knee position target moved {target_drift:.3f} rad. "
-      "That is still a position step, not a velocity command."
-    )
-  if float(wheel_target.abs().max()) > _WHEEL_TARGET_EPS:
-    raise SystemExit("Wheel velocity target was not held at 0.")
-  if float(wheel_z.max() - wheel_z.min()) < 0.02:
-    raise SystemExit("Wheels did not move against the bump.")
+def _assert_spin(env: ManagerBasedRlEnv, angles: torch.Tensor, speeds: torch.Tensor) -> None:
+  """Require every shin to wind the same world way at the tumble speed."""
+  signs = env.action_manager.get_term("knee_pos")._axis_signs
+  traveled = angles[-1] - angles[0]
+  print(f"knee travel {traveled.tolist()} rad")
+  print(f"speed target {speeds[-1].tolist()} rad/s")
+  world = traveled * signs
+  if float(world.min()) <= float(_FULL_TURN):
+    raise SystemExit(f"A shin only wound {float(world.min()):.3f} rad.")
+  expected = signs * KNEE_VELOCITY_ACTION_SCALE
+  if float((speeds - expected).abs().max()) > _SPEED_EPS:
+    raise SystemExit(f"Knee speed target was not {expected.tolist()}.")
 
 
 if __name__ == "__main__":

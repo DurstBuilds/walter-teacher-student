@@ -1,4 +1,4 @@
-"""Scenes, payloads, and saved checkpoints for the panel."""
+"""Scenes and saved checkpoints for the panel."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from walter_rl.assets.payloads import available_payloads
 from walter_rl.panel.paths import checkpoint_log_roots
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _TRAIN_ANG_VEL_Z,
@@ -17,21 +16,13 @@ _RUN_FORMAT = "%Y-%m-%d_%H-%M-%S"
 _MODEL_NAME = re.compile(r"^model_(\d+)\.pt$")
 _EXPERIMENTS = (
   ("walter_fs_privileged_teacher", "privileged_teacher", "Privileged teacher"),
-  ("walter_fs_state_machine", "state_machine", "State machine"),
-  ("walter_fs_velocity", "velocity", "Velocity"),
-  ("walter_fs_teacher", "teacher", "Teacher"),
 )
-_PAYLOAD_DETAILS = {
-  "rider": "75 kg seated human on the torso.",
-}
 
 
 def catalog() -> dict:
   """Return the choices the page renders."""
   return {
     "scenes": _scenes(),
-    "policies": _policies(),
-    "payloads": _payload_choices(),
     "viewers": _viewers(),
     "devices": _devices(),
     "defaults": _defaults(),
@@ -62,27 +53,6 @@ def _scenes() -> list[dict]:
   ]
 
 
-def _policies() -> list[dict]:
-  """Controllers the play tab can launch."""
-  return [
-    {
-      "id": "pd",
-      "label": "Classical PD",
-      "detail": "Balance, speed, and skid steering in code.",
-    },
-    {
-      "id": "smooth-tumble",
-      "label": "Smooth tumble",
-      "detail": "The same controller with a smoother tumble recovery.",
-    },
-    {
-      "id": "checkpoint",
-      "label": "Trained checkpoint",
-      "detail": "A saved PPO policy.",
-    },
-  ]
-
-
 def _viewers() -> list[dict]:
   """Where playback draws the robot."""
   return [
@@ -103,8 +73,7 @@ def _devices() -> list[dict]:
 def _defaults() -> dict:
   """Values the page fills in before the user changes anything."""
   return {
-    "scene": "flat",
-    "policy": "pd",
+    "scene": "teacher",
     "viewer": "viser",
     "device": "auto",
     "play_num_envs": 1,
@@ -122,16 +91,6 @@ def list_runs(root: Path) -> list[dict]:
   found = [item for item in (_collect_run(root, path) for path in _run_dirs(root)) if item]
   found.sort(key=lambda item: item[0], reverse=True)
   return [item[1] for item in found]
-
-
-def _payload_choices() -> list[dict]:
-  """None, then each registered rigid mass."""
-  choices = [{"id": "", "label": "None", "detail": "Robot only."}]
-  for name in available_payloads():
-    label = name[:1].upper() + name[1:]
-    detail = _PAYLOAD_DETAILS.get(name, "Rigid mass on the torso.")
-    choices.append({"id": name, "label": label, "detail": detail})
-  return choices
 
 
 def _run_dirs(root: Path) -> list[Path]:
@@ -155,6 +114,8 @@ def _collect_run(root: Path, path: Path) -> tuple[str, dict] | None:
     "kind": kind,
     "experiment": experiment,
     "run": run_label,
+    "name": path.name,
+    "dir": path.resolve().relative_to(root.resolve()).as_posix(),
     "checkpoints": checkpoints,
   }
 
@@ -193,6 +154,5 @@ def _run_label(path: Path) -> tuple[str, str]:
     moment = datetime.strptime(path.name, _RUN_FORMAT)
   except ValueError:
     stamp = datetime.fromtimestamp(path.stat().st_mtime)
-    text = stamp.strftime("%Y-%m-%d %H:%M")
-    return text, stamp.strftime("%Y-%m-%d %H:%M:%S")
+    return path.name, stamp.strftime("%Y-%m-%d %H:%M:%S")
   return moment.strftime("%Y-%m-%d %H:%M"), moment.strftime("%Y-%m-%d %H:%M:%S")

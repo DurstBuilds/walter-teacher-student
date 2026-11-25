@@ -19,23 +19,20 @@ from rsl_rl.runners import OnPolicyRunner
 from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
 from mjlab.viewer.viewer_config import ViewerConfig
 
-from walter_rl.rl.checkpoint_kind import (
-  is_privileged_teacher_checkpoint,
-  is_teacher_checkpoint,
-)
+from walter_rl.panel.overlay import install_checkpoint_policy
+from walter_rl.rl.checkpoint_kind import is_privileged_teacher_checkpoint
 from walter_rl.rl.checkpoint_policy import CheckpointPolicy
-from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg, teacher_ppo_runner_cfg
-from walter_rl.rl.teacher_env import TeacherStudentEnv
-from walter_rl.rl.vecenv import RslRlVecEnvWrapper, TeacherStudentVecEnv
+from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
+from walter_rl.rl.vecenv import RslRlVecEnvWrapper
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
-  apply_checkpoint_height_scan,
   walter_fs_privileged_teacher_env_cfg,
-  walter_fs_teacher_env_cfg,
 )
 
 _MAX_CLIP_S = 15.0
 _VIDEO_WIDTH = 640
 _VIDEO_HEIGHT = 480
+# Course play mode sits at 6 m. Three quarters of that is a 25% zoom in.
+_CAMERA_DISTANCE_M = 4.5
 
 
 def main() -> None:
@@ -76,14 +73,12 @@ def _open_course(
   device: str,
 ) -> tuple[ManagerBasedRlEnv, CheckpointPolicy, OnPolicyRunner]:
   """Build a one-env course scene and load the checkpoint onto it."""
-  if is_privileged_teacher_checkpoint(checkpoint):
-    env, wrapped, agent_cfg = _privileged_course(checkpoint, device)
-  elif is_teacher_checkpoint(checkpoint):
-    env, wrapped, agent_cfg = _teacher_course(device)
-  else:
+  if not is_privileged_teacher_checkpoint(checkpoint):
     raise SystemExit(
-      "State-machine checkpoints are no longer supported for course eval."
+      "Course eval loads a walter_fs_privileged_teacher checkpoint. "
+      f"Got {checkpoint}."
     )
+  env, wrapped, agent_cfg = _privileged_course(checkpoint, device)
   return _load_policy(env, wrapped, agent_cfg, checkpoint, device)
 
 
@@ -91,31 +86,16 @@ def _privileged_course(
   checkpoint: Path,
   device: str,
 ) -> tuple[ManagerBasedRlEnv, RslRlVecEnvWrapper, dict]:
-  """Privileged 16-D teacher on the course."""
+  """Privileged 11-D teacher on the course."""
   cfg = walter_fs_privileged_teacher_env_cfg(play=True, task="course")
-  apply_checkpoint_height_scan(cfg, checkpoint)
   _prepare_clip(cfg)
-  env = ManagerBasedRlEnv(cfg, device=device, render_mode="rgb_array")
   agent_cfg = privileged_teacher_ppo_runner_cfg(
     max_iterations=1,
     experiment_name="walter_fs_eval_course",
   )
+  install_checkpoint_policy(cfg, agent_cfg, checkpoint)
+  env = ManagerBasedRlEnv(cfg, device=device, render_mode="rgb_array")
   wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg["clip_actions"])
-  return env, wrapped, agent_cfg
-
-
-def _teacher_course(
-  device: str,
-) -> tuple[TeacherStudentEnv, TeacherStudentVecEnv, dict]:
-  """17-D teacher student on the course."""
-  cfg = walter_fs_teacher_env_cfg(play=True, task="course")
-  _prepare_clip(cfg)
-  env = TeacherStudentEnv(cfg, device=device, render_mode="rgb_array")
-  agent_cfg = teacher_ppo_runner_cfg(
-    max_iterations=1,
-    experiment_name="walter_fs_eval_course",
-  )
-  wrapped = TeacherStudentVecEnv(env, clip_actions=agent_cfg["clip_actions"])
   return env, wrapped, agent_cfg
 
 
@@ -134,14 +114,32 @@ def _load_policy(
 
 
 def _prepare_clip(cfg: ManagerBasedRlEnvCfg) -> None:
-  """One env, no mid-clip reset, camera following the torso."""
+  """One env, no mid-clip reset, camera following the torso.
+
+  Debug drawings (the cyan scan and command arrows) stay out of the clip.
+  Shadows stay off: MuJoCo's shadow map paints a striped triangle on the
+  floor and scratch lines across the wave when the course is larger than
+  the shadow frustum.
+  """
   cfg.scene.num_envs = 1
   cfg.terminations.clear()
+  _hide_debug_drawings(cfg)
   cfg.viewer.origin_type = ViewerConfig.OriginType.ASSET_BODY
   cfg.viewer.entity_name = "robot"
   cfg.viewer.body_name = "back_torso"
+  cfg.viewer.distance = _CAMERA_DISTANCE_M
+  cfg.viewer.enable_shadows = False
   cfg.viewer.width = _VIDEO_WIDTH
   cfg.viewer.height = _VIDEO_HEIGHT
+
+
+def _hide_debug_drawings(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Turn off scan dots and command arrows for the recording."""
+  for sensor in cfg.scene.sensors or ():
+    if hasattr(sensor, "debug_vis"):
+      sensor.debug_vis = False
+  for command in cfg.commands.values():
+    command.debug_vis = False
 
 
 def _roll_clip(

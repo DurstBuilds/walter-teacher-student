@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -80,15 +79,6 @@ def _step_axis(slider, direction: float) -> float:
   return stepped * level
 
 
-# Walter hips stop at ±70 deg. The slider shows degrees; the command is radians.
-# Positive splays the front hips forward and the rear hips backward.
-_HIP_ANGLE_LIMIT_DEG = 70.0
-_HIP_ANGLE_DEFAULT_DEG = 30.0
-# Knee zero offset, same scale and front/rear signs as the hip slider.
-_KNEE_ANGLE_LIMIT_DEG = 70.0
-_KNEE_ANGLE_DEFAULT_DEG = 20.0
-
-
 def _axis_level(slider) -> float:
   """Half the slider max, snapped to its step. This is the '1' position."""
   step = float(slider.step)
@@ -152,21 +142,6 @@ class UniformVelocityCommand(CommandTerm):
 
     self.metrics["error_vel_xy"] = torch.zeros(self.num_envs, device=self.device)
     self.metrics["error_vel_yaw"] = torch.zeros(self.num_envs, device=self.device)
-    # Radians. Positive points the front hips forward and the rear hips back.
-    self.hip_angle = torch.zeros(self.num_envs, device=self.device)
-    # Radians. Positive lowers the front inner wheels. Tank Mode flips the
-    # rear zero, so the same command raises the rear inner wheels.
-    self.knee_angle = torch.zeros(self.num_envs, device=self.device)
-    # Latched with the pose sliders. The knee servo reads this each action.
-    self.tank_mode = False
-    # Positive hip_angle points the front hips forward. Flip matches the rear.
-    self.flip_front_hip = False
-    # Play switches. Tumbling and orientation start on. Torque and speed stay
-    # on the peak envelope until the rated caps are checked.
-    self.tumbling_enabled = True
-    self.orientation_enabled = True
-    self.cap_rated_torque = False
-    self.cap_rated_speed = False
 
     ride_range = cfg.ranges.ride_height
     if ride_range is None:
@@ -181,16 +156,8 @@ class UniformVelocityCommand(CommandTerm):
 
     # Set by create_gui() when the viewer is active.
     self._joystick_enabled: viser.GuiCheckboxHandle | None = None
-    self._tank_mode: viser.GuiCheckboxHandle | None = None
-    self._flip_front_hip: viser.GuiCheckboxHandle | None = None
-    self._tumbling_enabled: viser.GuiCheckboxHandle | None = None
-    self._orientation_enabled: viser.GuiCheckboxHandle | None = None
-    self._cap_rated_torque: viser.GuiCheckboxHandle | None = None
-    self._cap_rated_speed: viser.GuiCheckboxHandle | None = None
     self._joystick_sliders: list[viser.GuiSliderHandle] = []
     self._ride_height_slider: viser.GuiSliderHandle | None = None
-    self._hip_angle_slider: viser.GuiSliderHandle | None = None
-    self._knee_angle_slider: viser.GuiSliderHandle | None = None
     self._joystick_get_env_idx: Callable[[], int] | None = None
 
   @property
@@ -311,7 +278,7 @@ class UniformVelocityCommand(CommandTerm):
     on_change: Callable[[], None] | None = None,
     request_action: Callable[[str, Any], None] | None = None,
   ) -> None:
-    """Create velocity joystick sliders in the Viser viewer."""
+    """Twist joystick: body-frame velocity for the selected environment."""
     from viser import Icon
 
     ranges = self.cfg.ranges
@@ -325,27 +292,6 @@ class UniformVelocityCommand(CommandTerm):
 
     with server.gui.add_folder(name.capitalize()):
       enabled = server.gui.add_checkbox("Enable", initial_value=False)
-      tank_mode = server.gui.add_checkbox("Tank Mode", initial_value=False)
-      tumbling = server.gui.add_checkbox(
-        "Tumbling",
-        initial_value=True,
-        hint="Spin the knees after a forward stall.",
-      )
-      orientation = server.gui.add_checkbox(
-        "Orientation",
-        initial_value=True,
-        hint="Level pitch and roll. Unchecked, those errors are zero.",
-      )
-      rated_torque = server.gui.add_checkbox(
-        "Rated torque cap",
-        initial_value=False,
-        hint="Hold each DC motor at its continuous torque instead of peak.",
-      )
-      rated_speed = server.gui.add_checkbox(
-        "Rated speed cap",
-        initial_value=False,
-        hint="Drop each DC motor's driving torque to zero at rated speed.",
-      )
 
       for label, max_val in axes:
         # A locked axis (for example lateral speed fixed at 0) cannot host a
@@ -377,39 +323,6 @@ class UniformVelocityCommand(CommandTerm):
 
         sliders.append(slider)
 
-      flip_front_hip = server.gui.add_checkbox(
-        "Flip front hip",
-        initial_value=False,
-        hint=(
-          "Reverse the front hip so it swings with the rear. "
-          "Unchecked, positive hip_angle points the front hips forward."
-        ),
-      )
-      hip_slider = server.gui.add_slider(
-        "hip_angle",
-        min=-_HIP_ANGLE_LIMIT_DEG,
-        max=_HIP_ANGLE_LIMIT_DEG,
-        step=1.0,
-        initial_value=_HIP_ANGLE_DEFAULT_DEG,
-        marks=(
-          (-_HIP_ANGLE_LIMIT_DEG, "-70°"),
-          (0.0, "0°"),
-          (_HIP_ANGLE_LIMIT_DEG, "70°"),
-        ),
-      )
-      knee_slider = server.gui.add_slider(
-        "knee_angle",
-        min=-_KNEE_ANGLE_LIMIT_DEG,
-        max=_KNEE_ANGLE_LIMIT_DEG,
-        step=1.0,
-        initial_value=_KNEE_ANGLE_DEFAULT_DEG,
-        marks=(
-          (-_KNEE_ANGLE_LIMIT_DEG, "-70°"),
-          (0.0, "0°"),
-          (_KNEE_ANGLE_LIMIT_DEG, "70°"),
-        ),
-      )
-
       ride_slider = None
       if ranges.ride_height is not None:
         ride_low, ride_high = ranges.ride_height
@@ -430,51 +343,19 @@ class UniformVelocityCommand(CommandTerm):
         # Zero clears velocity. Ride height 0 is a crouch, so return to full height.
         if ride_slider is not None and ranges.ride_height is not None:
           ride_slider.value = ranges.ride_height[1]
-        hip_slider.value = 0.0
-        knee_slider.value = 0.0
 
       server.gui.add_markdown(
         "Keys: **I**/**K** step forward speed and **J**/**L** step yaw "
         "through negative, stop, and positive (half of that axis max).\n\n"
-        "**Tank Mode** applies **hip_angle** and **knee_angle**. Unchecked, "
-        "both commands are zero and the sliders keep their values.\n\n"
-        "**Tumbling** spins the knees after a forward stall. Unchecked, "
-        "the knees stay on the roll pose.\n\n"
-        "**Orientation** levels pitch and roll. Unchecked, those errors "
-        "are zero and the hips and knees hold the pose commands.\n\n"
-        "**Rated torque cap** holds every DC motor at its continuous "
-        "torque. Unchecked, the peak envelope is used.\n\n"
-        "**Rated speed cap** makes driving torque fall to zero at rated "
-        "speed. Unchecked, that corner is the no-load speed.\n\n"
-        "**hip_angle** is degrees. Positive points the front hips forward "
-        "and the rear hips backward. **Flip front hip** reverses the front, "
-        "so positive swings it with the rear. A tumble solves the front hip "
-        "again for that sign, and the knee still holds the body level.\n\n"
-        "**knee_angle** is degrees and shifts the knee zero. Positive lowers "
-        "the front inner wheels. With **Tank Mode** on, the rear zero moves "
-        "the other way, so positive raises the rear inner wheels."
+        "With **Enable** checked, the sliders override the command for the "
+        "selected environment. Leg pose and motors are on the **Actions** tab."
       )
 
     _bind_axis_hotkeys(server, enabled, sliders)
 
-    # Store GUI state for compute() override.
     self._joystick_enabled = enabled
-    self._tank_mode = tank_mode
-    self.tank_mode = bool(tank_mode.value)
-    self._flip_front_hip = flip_front_hip
-    self.flip_front_hip = bool(flip_front_hip.value)
-    self._tumbling_enabled = tumbling
-    self.tumbling_enabled = bool(tumbling.value)
-    self._orientation_enabled = orientation
-    self.orientation_enabled = bool(orientation.value)
-    self._cap_rated_torque = rated_torque
-    self.cap_rated_torque = bool(rated_torque.value)
-    self._cap_rated_speed = rated_speed
-    self.cap_rated_speed = bool(rated_speed.value)
     self._joystick_sliders = sliders
     self._ride_height_slider = ride_slider
-    self._hip_angle_slider = hip_slider
-    self._knee_angle_slider = knee_slider
     self._joystick_get_env_idx = get_env_idx
 
   def compute(
@@ -488,38 +369,6 @@ class UniformVelocityCommand(CommandTerm):
         self.vel_command_b[idx, i] = s.value
       if self._ride_height_slider is not None and self.ride_height is not None:
         self.ride_height[idx] = self._ride_height_slider.value
-    self._apply_hip_slider()
-    self._apply_knee_slider()
-    if self._tank_mode is not None:
-      self.tank_mode = bool(self._tank_mode.value)
-    if self._flip_front_hip is not None:
-      self.flip_front_hip = bool(self._flip_front_hip.value)
-    if self._tumbling_enabled is not None:
-      self.tumbling_enabled = bool(self._tumbling_enabled.value)
-    if self._orientation_enabled is not None:
-      self.orientation_enabled = bool(self._orientation_enabled.value)
-    if self._cap_rated_torque is not None:
-      self.cap_rated_torque = bool(self._cap_rated_torque.value)
-    if self._cap_rated_speed is not None:
-      self.cap_rated_speed = bool(self._cap_rated_speed.value)
-
-  def _apply_hip_slider(self) -> None:
-    """Copy the hip pose slider while Tank Mode is on."""
-    self._apply_pose_slider(self._hip_angle_slider, self.hip_angle)
-
-  def _apply_knee_slider(self) -> None:
-    """Copy the knee zero slider while Tank Mode is on."""
-    self._apply_pose_slider(self._knee_angle_slider, self.knee_angle)
-
-  def _apply_pose_slider(self, slider, target: torch.Tensor) -> None:
-    """Write one pose slider, or zero it when Tank Mode is off."""
-    if slider is None or self._joystick_get_env_idx is None:
-      return
-    idx = self._joystick_get_env_idx()
-    if self._tank_mode is not None and bool(self._tank_mode.value):
-      target[idx] = math.radians(float(slider.value))
-      return
-    target[idx] = 0.0
 
   # Visualization.
 

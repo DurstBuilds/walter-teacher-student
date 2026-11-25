@@ -132,12 +132,16 @@ _ACTION_UNIT = {
   "RelativeJointPositionAction": "rad",
   "JointVelocityAction": "rad/s",
   "LockableWheelVelocityAction": "rad/s",
+  "AbsoluteKneeSinAction": "sin",
+  "KneeTumbleAction": "rad/s",
 }
 _ACTION_KIND = {
   "JointPositionAction": "position",
   "RelativeJointPositionAction": "position step",
   "JointVelocityAction": "velocity",
   "LockableWheelVelocityAction": "velocity",
+  "AbsoluteKneeSinAction": "sin pose",
+  "KneeTumbleAction": "tumble",
 }
 
 
@@ -222,8 +226,11 @@ def _term_channels(
   names = list(getattr(term, "target_names", []) or [])
   channels: list[ActionChannel] = []
   for index in range(int(term.action_dim)):
-    raw_name = names[index] if index < len(names) else str(index)
-    label = joint_label(raw_name) if joint_label is not None else raw_name
+    if type(term).__name__ == "KneeTumbleAction":
+      label = "all knees"
+    else:
+      raw_name = names[index] if index < len(names) else str(index)
+      label = joint_label(raw_name) if joint_label is not None else raw_name
     channels.append(ActionChannel(label, term, index))
   return channels
 
@@ -257,13 +264,32 @@ def _scaled_command(term: Any, env_idx: int, index: int) -> tuple[float, float]:
   """Physical command and the full-scale bar for one action column.
 
   The bar fills when the raw policy output reaches ±1. The printed number
-  is that output times the term scale, in radians or rad/s.
+  is that output times the term scale, in radians or rad/s. Knee tumble is
+  the exception: the number is the shared spin actually sent to the knees,
+  which stays 0 until the raw action crosses the latch.
   """
+  if type(term).__name__ == "KneeTumbleAction":
+    return _tumble_command(term, env_idx)
   raw = float(term.raw_action[env_idx, index].detach().cpu())
   scale = _scale_at(term, env_idx, index)
   if not math.isfinite(scale) or scale == 0.0:
     return raw, 1.0
   return raw * scale, abs(scale)
+
+
+def _tumble_command(term: Any, env_idx: int) -> tuple[float, float]:
+  """Applied knee spin in rad/s, and the bar length for one raw unit of excess.
+
+  ``raw * scale`` is not the motor command. Above the threshold the spin is
+  ``(raw - threshold) * scale``. Below it, a knee that has not yet crossed
+  its commanded angle, or that angle plus 180°, keeps the coast speed.
+  """
+  scale = float(term._scale)
+  if not math.isfinite(scale) or scale == 0.0:
+    raw = float(term.raw_action[env_idx, 0].detach().cpu())
+    return raw, 1.0
+  speed = float(term._speed_cmd[env_idx].detach().cpu())
+  return speed, abs(scale)
 
 
 def _scale_at(term: Any, env_idx: int, index: int) -> float:

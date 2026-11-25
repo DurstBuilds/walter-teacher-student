@@ -1,32 +1,88 @@
 # walter-teacher-student
 
-![License](https://img.shields.io/badge/License-Unspecified-lightgrey)
-![Build Status](https://img.shields.io/badge/Build-In_Progress-lightgrey)
-![Version](https://img.shields.io/badge/Version-0.1.0-blue)
+## Quick start
+
+**walter-teacher-student** trains locomotion for the full-scale WaLTER robot. The usual way in is the local panel: it edits the teacher, starts play, train, and eval, and opens TensorBoard.
+
+You need [uv](https://docs.astral.sh/uv/), Python 3.12 or 3.13, and Linux. An NVIDIA GPU is optional. Training uses `cuda:0` when PyTorch can see one, and CPU otherwise.
+
+```bash
+git clone https://github.com/DurstBuilds/walter-teacher-student.git
+cd walter-teacher-student
+uv python install 3.13
+uv sync
+uv run scripts/panel.py
+```
+
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). The same process starts TensorBoard at [http://127.0.0.1:6006](http://127.0.0.1:6006) on `logs/rsl_rl`. `--port` changes the panel port. Ctrl-C stops the panel, the job it spawned, and the TensorBoard process it started.
+
+The page has three columns:
+
+1. **Tabs** on the left: Rewards, Curriculum, Observations, Randomization, Terrain, Simulation, Hyperparams.
+2. **Sub-system config** in the middle: the fields for the selected tab. Type a preset name and press Save to store that tab. Load replaces that tab from `logs/panel/presets/`.
+3. **Execution** on the right: run name, checkpoint, New run or Resume, scene, viewer, environment count, and the Play / Evaluate / Start training buttons. A reward curve plots `Train/mean_reward` while a run is going.
+
+One play, train, or eval process runs at a time. Abort stops it. Student training is not available.
+
+A first training launch from the page uses 1024 environments and 1000 updates, on the GPU when one is present. The cost-of-transport schedule still finishes at iteration 3000, so that default run ends in phase B. Raise **Training step** to train through phase D.
 
 ## 1. Introduction
 
-**walter-teacher-student** trains locomotion policies for the full-scale WaLTER robot. WaLTER is a wheeled-leg platform: four hip joints, four continuous knee joints, eight driven wheels, and a waist (`head_joint`) held at zero. The package name is `walter_rl` **0.1.0**. This checkout is the teacher-student stack: a privileged PPO teacher that acts on the 16-D plant, and a 17-D student environment that is scored against a scan-conditioned full-body PD target.
+WaLTER is a wheeled-leg platform: four hips, four continuous knees, eight driven wheels, and a waist held at zero. The package is `walter_rl` **0.1.0**.
 
-The teacher is the only training path: `scripts/train.py` exits unless you pass `--teacher`. Training ignores `--task` and always builds one 8-column by 10-row curriculum (flat, waves, round and square speed bumps, stairs, rough, and a cube grid). Playback of that checkpoint uses `--task`: `teacher` is this grid, and `flat`, `rough`, `rough-test`, `stairs`, and `course` keep the same policy observation on those scenes. The actor is a Gaussian policy. Noisy proprioception goes straight into the policy MLP. A separate encoder compresses a privileged vector (body velocity, a forward height scan, wheel contact, and physics scales) to a 32-D latent and concatenates it with proprioception. The critic reads clean proprioception plus the raw privileged vector. A cost-of-transport penalty and the terrain-column gate follow a four-phase schedule that finishes at iteration 3000.
+The path is a privileged teacher, then a student. The teacher is what trains today. It is a Gaussian PPO policy with an 11-D action: four hip positions, four knee sin-poses, one shared knee tumble, and two wheel velocities (all left axles, then all right axles). Clean proprioception goes into the policy MLP. A separate encoder compresses a privileged vector (body velocity, a forward height scan, wheel contact, and physics scales) to a 32-D latent and concatenates it with proprioception. The critic reads the same clean proprioception plus the raw privileged vector. A cost-of-transport penalty and the terrain-column gate follow a four-phase schedule that finishes at iteration 3000.
 
-The student lives in `TeacherStudentEnv`. It outputs 17 numbers (four hips, eight wheels, a `drive_state`, and four knee positions) and decodes them into the 16-D plant command. Before each physics step the environment stores the PD action from the state the student saw: the reactive PD on a closed forward-scan gate, and that same command with tumble forced on when the gate is open. Student PPO is not wired in `scripts/train.py` yet (the panel shows the slot but rejects the request). Playback, cell clips, `scripts/check_teacher_reward.py`, and manual env construction do exercise the 17-D student. Legacy state-machine checkpoints and `scripts/eval_state_machine.py` still exist in the tree, but the state-machine scene configs were removed from `env_cfgs.py` and `play.py` no longer loads those checkpoints.
+The student is the next stage: a policy trained against a selected teacher checkpoint. `scripts/train.py` does not train it yet, and the panel has no student launch.
 
 How an MJCF file becomes a joint torque is in [`SIMULATION.md`](SIMULATION.md). Masses and link lengths are in [`src/walter_rl/assets/walter_fs/README.md`](src/walter_rl/assets/walter_fs/README.md).
 
-### Key Features
+### Key features
 
-- Privileged teacher (`--teacher`) at 10 Hz. Plant action is hip position, relative knee position, and wheel velocity. Actor MLP 512/256/128 with a privileged encoder 256/128 → 32. Critic MLP 512/256/128. Gaussian actor, 10 steps per environment per update (1 s). Discount `0.99**5` and GAE lambda `0.95**5`.
-- Curriculum grid of eight terrains and ten rows, 8 m tiles, spawn on row 0. Speed-bump rows run from `0.2 R` to `2.5 R` with wheel radius `R = 0.11` m. Stair columns use 0.06–0.22 m steps. Bump columns promote only after the body passes a bump center.
-- Phase schedule in `teacher_schedule.py`. Phase A is iterations `[0, 300)`: cost-of-transport weight 0, resets locked to flat and wave. Phase B is `[300, 1500)`: weight ramps 0 → 0.05 and columns unlock at 300. Phase C is `[1500, 3000)`: weight ramps 0.05 → 0.1. Phase D holds 0.1 from iteration 3000.
-- Domain randomization on the teacher: wheel friction `[0.4, 1.2]`, back-torso mass scale `[0.8, 1.2]`, motor effort scale `[0.8, 1.2]`, and actuator command lag of 0–4 steps.
-- 17-D student environment. `drive_state` inside ±0.5 keeps the knee position commands. Outside that band every knee integrates one shared reference at `drive_state * 3` rad/s, clamped to ±5 rad/s. Match reward weight is `TRACK_TEACHER_WEIGHT = 1` (kernel in `[0, 1]`).
-- Classical full-body PD playback and a smooth-tumble variant that holds hip height level while the knees spin.
-- During privileged training, every 500 iterations `scripts/eval_course.py` records a 15 s `course` clip under `eval_vids/` in the run folder. Training pauses until the GPU is free again.
-- rsl-rl 5.4 `OnPolicyRunner`, TensorBoard logs under `logs/rsl_rl/`, and a localhost panel that runs one play or train process.
-- Checked-in full-scale MJCF (`walter_fs.xml`), with generator motors stripped and CubeMars DC motor actuators attached.
+- Privileged teacher at 50 Hz. Actor MLP 512/256/128 with a privileged encoder 256/128 → 32. Critic MLP 512/256/128. Gaussian actor, 50 steps per environment per update (1 s). Discount `0.99` and GAE lambda `0.95`.
+- Curriculum grid of eight terrains and ten rows, 8 m tiles, spawn on row 0. Speed-bump rows run from `0.5 R` to `2.75 R` with wheel radius `R = 0.11` m. Stair columns use 0.06–0.22 m steps. Bump columns promote only after the body passes a bump center.
+- Phase schedule in `teacher_schedule.py`. Phase A is iterations `[0, 300)`: cost-of-transport weight 0, resets locked to flat and wave. Phase B is `[300, 1500)`: weight ramps 0 → 0.1 and columns unlock at 300. Phase C is `[1500, 3000)`: weight ramps 0.1 → 0.25. Phase D holds 0.25 from iteration 3000. The panel Curriculum tab edits these knots.
+- Domain randomization: wheel friction `[0.4, 1.2]`, back-torso mass scale `[0.8, 1.2]`, motor effort scale `[0.8, 1.2]`, center-of-mass offsets, actuator command lag of 0–4 physics steps, and torso pushes. The panel can turn the whole set off.
+- During training, every 500 iterations `scripts/eval_course.py` records a 15 s `course` clip under `eval_vids/` in the run folder. Training pauses until the GPU is free again. `--skip-eval-video` turns that off.
+- rsl-rl 5.4 `OnPolicyRunner`, TensorBoard logs under `logs/rsl_rl/`, and a localhost panel that runs one play, train, or eval process.
 
-## 2. User Manual
+## 2. Panel
+
+```bash
+uv run scripts/panel.py
+```
+
+The panel writes the armed settings to `logs/panel/active.json` and passes that file to `scripts/train.py --config`. Editing a field and starting training is enough. The code defaults in section 4 apply when that file is absent. Each new run copies the overlay to `overlay.json` and a shape fingerprint to `layout.json` in the run folder. Play and course clips load `overlay.json` so the robot matches the checkpoint. Resume refuses a checkpoint whose observation layout or network widths differ from the armed overlay.
+
+| Control | What it does |
+| --- | --- |
+| Rewards | Reward and penalty weights, the kernel widths on tracking and ride height, and the tumble-climb command and stall speeds. Each weight has a plot of that term’s reward per step. Cost of transport stays on the Curriculum tab. |
+| Curriculum | Cost-of-transport knots, terrain and speed-bump column unlock iterations, promote distance, and demote fraction. |
+| Observations | Which proprio and privileged terms are on, their history, and the height-scan size. Turning a term off, or changing history, the scan, or the control rate, changes the network shape. |
+| Randomization | Master switch, then friction, mass, effort, center of mass, command delay, and push ranges. |
+| Terrain | Which of the eight columns are in the grid, bump heights in wheel radii, wave and stair ranges, rows, and tile size. |
+| Simulation | Control rate, episode length, hip and knee gains, action scales, and the forward and yaw command ranges. |
+| Hyperparams | Learning rate, entropy, clip, discount, GAE lambda, epochs, minibatches, steps per environment, save interval, and network widths. |
+| Preset name | Saves or loads the current tab only. Names are letters, numbers, `_`, and `-`. |
+| Run name | Suffix after today's date, as in `2026-11-20_name`. Blank uses `YYYY-MM-DD_HH-MM-SS`. |
+| Active policy | Checkpoints under `logs/rsl_rl`, newest run first. |
+| Rename | Renames a privileged-teacher run that is not the live job. |
+| New run / Resume | Resume continues from the selected checkpoint into a new dated folder. `--max-iterations` counts additional updates. |
+| Scene | Playback ground. Training always builds the teacher grid. The scene dropdown does not change that grid. |
+| Viewer | Browser (Viser) or a local MuJoCo window. Play prints a viewer link in the log when Viser starts. |
+| Env instances | Parallel environments for training. Default 1024. Limit 16384. |
+| Play robots | Parallel environments for playback. Default 1. |
+| Training step | PPO updates for this launch. Default 1000. Limit 100000. |
+| Processor | Automatic, GPU, or CPU. |
+| Start training | Privileged teacher. The page sends `role: teacher`. |
+| Play | `scripts/play.py` on the selected checkpoint and scene. |
+| Evaluate | Headless `scripts/eval_teacher.py` on the selected checkpoint (16 environments, 4 episodes). |
+| Abort | Stops the current child. |
+
+`logs/panel/launch.json` remembers the last environment count, update count, processor, and run suffix.
+
+## 3. Command line
+
+`uv sync` creates `.venv` and installs `walter_rl`, `mjlab`, `rsl-rl-lib`, and `tensorboard`. CUDA and CPU PyTorch indexes are declared as optional extras on `mjlab` (`cu128` and `cpu`). The root project does not select either extra; the lockfile resolves the default `torch==2.14.0` wheel.
 
 ### Prerequisites
 
@@ -58,49 +114,55 @@ RL packages from the root `pyproject.toml`:
 | tensordict | unpinned; the rsl-rl adapter packs observations as a `TensorDict` |
 | mjlab | editable path source, version **1.6.0** in this tree |
 
-### Installation
+### Train
 
-Clone the repository and sync the lockfile. `walter_rl` depends on the vendored `mjlab` tree as an editable path source.
+The script defaults (`--num-envs 8`, `--max-iterations 2`) are a smoke test. Phase D begins at iteration 3000. The seed is 42. Training always builds the 8×10 teacher grid. Omit `--config` to keep the code defaults.
 
 ```bash
-git clone https://github.com/DurstBuilds/walter-teacher-student.git
-cd walter-teacher-student
-uv python install 3.13
-uv sync
+uv run python scripts/train.py --num-envs 1024 --max-iterations 3000
 ```
 
-`uv sync` creates `.venv` and installs `walter_rl`, `mjlab`, `rsl-rl-lib`, and `tensorboard`. CUDA and CPU PyTorch indexes are declared as optional extras on `mjlab` (`cu128` and `cpu`). The root project does not select either extra; the lockfile resolves the default `torch==2.14.0` wheel.
-
-### Quick Start / Usage
-
-Train the privileged teacher through the cost-of-transport schedule. `--teacher` is required. The script defaults (`--num-envs 8`, `--max-iterations 2`) are a smoke test. Phase D begins at iteration 3000. The seed is 42. `--task` is ignored on this path.
+Logs go to `logs/rsl_rl/walter_fs_privileged_teacher/<YYYY-MM-DD_HH-MM-SS>/`. `--run-name` replaces the clock suffix, as in `2026-11-20_name`. Checkpoints are `model_<iteration>.pt`, saved every 50 updates. Continue a run with `--resume`. `--max-iterations` counts additional updates, and the new files go in a fresh dated directory. Resume also advances the environment step counter so the cost-of-transport weight and the column gate match the loaded iteration.
 
 ```bash
-uv run python scripts/train.py --teacher --num-envs 1024 --max-iterations 3000
-```
-
-Logs go to `logs/rsl_rl/walter_fs_privileged_teacher/<timestamp>/`. Checkpoints are `model_<iteration>.pt`, saved every 50 updates. Continue a run with `--resume`. `--max-iterations` counts additional updates, and the new files go in a fresh timestamp directory. Resume also advances the environment step counter so the cost-of-transport weight and the column gate match the loaded iteration.
-
-```bash
-uv run python scripts/train.py --teacher \
+uv run python scripts/train.py \
   --resume logs/rsl_rl/walter_fs_privileged_teacher/<run>/model_1500.pt \
+  --config logs/panel/active.json \
+  --run-name continued \
   --max-iterations 1500
 ```
-
-Scalars land in the run directory:
 
 ```bash
 uv run tensorboard --logdir logs/rsl_rl
 ```
 
-Course progress videos are written automatically during training (`eval_vids/model_<iteration>.mp4` when the iteration is a multiple of 500). To record one by hand:
+The panel starts that TensorBoard for you.
+
+#### Training CLI
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--num-envs` | `8` | Parallel environments. The panel default is 1024. |
+| `--max-iterations` | `2` | PPO updates. On `--resume`, this is the number of additional updates. The panel default is 1000. |
+| `--lin-vel-x-min` / `--lin-vel-x-max` | `-1` / `1` | Forward command bounds, m/s, used when `--config` is omitted. Cube-root sampling (`power = 1/3`) on that span. |
+| `--ang-vel-z-min` / `--ang-vel-z-max` | `-1` / `1` | Yaw command bounds, rad/s, used when `--config` is omitted. 25% of resamples are still zero, and 15% are a full stop. |
+| `--device` | GPU if present | `cuda:0` or `cpu`. |
+| `--log-root` | `logs/rsl_rl` | Directory for new runs. |
+| `--resume` | none | Checkpoint file. Weights, optimizer, and the iteration counter are restored. Resume also writes the schedule for that iteration. A default layout may restore a legacy height scan via `apply_checkpoint_height_scan`. A custom layout must match `layout.json` beside the checkpoint. |
+| `--config` | none | Panel overlay JSON. Applied after the scene is built. The panel passes `logs/panel/active.json`. |
+| `--run-name` | clock time | Suffix after today's date. |
+| `--skip-eval-video` | off | Skip the course clip recorded every 500 iterations. |
+
+### Evaluate
+
+Course clips are written during training (`eval_vids/model_<iteration>.mp4` when the iteration is a multiple of 500). To record one by hand:
 
 ```bash
 uv run python scripts/eval_course.py \
   --checkpoint logs/rsl_rl/walter_fs_privileged_teacher/<run>/model_500.pt
 ```
 
-Score a teacher checkpoint on flat ground and on the round speed-bump column (rows 6 and 9 are pinned, along with a flat third of the environments). The script prints flat tracking error, bump crossing rate, mean absolute knee speed on flat versus bumps, and the rollover fraction.
+Score a checkpoint on flat ground and on the round speed-bump column (rows 6 and 9 are pinned, along with a flat third of the environments). The script prints flat tracking error, bump crossing rate, mean absolute knee speed on flat versus bumps, and the rollover fraction. The panel Evaluate button runs this with the defaults below.
 
 ```bash
 uv run python scripts/eval_teacher.py \
@@ -108,180 +170,98 @@ uv run python scripts/eval_teacher.py \
   --num-envs 16 --episodes 4
 ```
 
-Play that checkpoint. A path containing `walter_fs_privileged_teacher` loads the privileged policy. With `--task` omitted, the ground is the speed-bump grid (`teacher`). Pass another scene name to keep that policy and change the ground. Viser prints a local URL when the server starts.
+### Play
+
+`--checkpoint` is required. The path must contain `walter_fs_privileged_teacher`. With `--task` omitted, the ground is the speed-bump grid (`teacher`). Pass another scene name to keep the policy and change the ground. When the run folder has `overlay.json`, playback rebuilds that policy shape. The Viser reward bars use the armed panel weights, including the cost-of-transport schedule. Viser prints a local URL when the server starts. The panel surfaces that URL as Open viewer.
 
 ```bash
-uv run python scripts/play.py --policy checkpoint \
+uv run python scripts/play.py \
   --checkpoint logs/rsl_rl/walter_fs_privileged_teacher/<run>/model_3000.pt
-uv run python scripts/play.py --policy checkpoint --task flat \
+uv run python scripts/play.py --task flat \
   --checkpoint logs/rsl_rl/walter_fs_privileged_teacher/<run>/model_3000.pt
 ```
-
-Play the classical PD controller, or the smooth-tumble variant:
-
-```bash
-uv run python scripts/play.py --policy pd --task flat
-uv run python scripts/play_pd.py --task flat
-uv run python scripts/play_smooth_tumble.py --task rough --viewer viser
-```
-
-A path containing `walter_fs_teacher` and not `walter_fs_privileged_teacher` loads the 17-D student onto `TeacherStudentEnv`. `--teacher` on `play.py` forces that loader.
-
-```bash
-uv run python scripts/play.py --policy checkpoint --task rough-test \
-  --checkpoint logs/rsl_rl/walter_fs_teacher_rough-test/<run>/model_600.pt
-```
-
-Record one rough-test cell for the PD teacher or a 17-D student checkpoint. The clip is 8 s at a 1 m/s forward command. PD playback sets `follow_teacher`. `--ablate-scan` zeros the front and rear height scans before the policy reads them.
-
-```bash
-uv run python scripts/eval_cells.py --controller pd --cell flat --difficulty medium
-uv run python scripts/eval_cells.py --controller checkpoint --cell pyramid-stairs \
-  --difficulty hard --checkpoint logs/rsl_rl/walter_fs_teacher/<run>/model_600.pt
-```
-
-The panel serves play and train controls on localhost and runs one child process at a time:
-
-```bash
-uv run python scripts/panel.py
-```
-
-Open `http://127.0.0.1:8765`. `--port` changes the port. The **Teacher policy** tab always launches privileged training (`--teacher`). The scene dropdown does not change that grid. **Student policy** is reserved for future student PPO. Privileged teacher runs list checkpoints newest first; resumed runs need a path under `walter_fs_privileged_teacher`.
-
-Build a PD environment in Python when you do not want the viewer loop:
-
-```python
-from walter_rl.control.full_body_pd.env import make_pd_env
-from walter_rl.control.full_body_pd.policy import FullBodyPdPolicy
-
-env = make_pd_env("rough", play=True, num_envs=1)
-policy = FullBodyPdPolicy(env)
-action = policy(env.reset()[0])
-env.close()
-```
-
-`policy` ignores the observation tensor. It reads the robot state and the `twist` command.
-
-### Configuration
-
-There is no `.env` file. Behavior comes from CLI flags, `gains.py`, and two environment variables read by mjlab.
-
-#### Training CLI
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--teacher` | off (required) | Train the privileged 16-D teacher. Exits if omitted. Ignores `--task`. Logs under `walter_fs_privileged_teacher`. |
-| `--task` | `flat` | Accepted for CLI parity with playback but unused while training the privileged teacher. |
-| `--num-envs` | `8` | Parallel environments. The panel default is 1024. |
-| `--max-iterations` | `2` | PPO updates. On `--resume`, this is the number of additional updates. |
-| `--teacher-only-reward` | off | Rejected on the privileged path (legacy flag from the removed state-machine trainer). |
-| `--lin-vel-x-min` / `--lin-vel-x-max` | `0.25` / `1.25` | Forward command bounds, m/s. Cube-root sampling still averages 1 m/s inside the default span. |
-| `--ang-vel-z-min` / `--ang-vel-z-max` | `-1` / `1` | Yaw command bounds, rad/s. 75% of resamples are still zero, and 5% are a full stop. |
-| `--device` | GPU if present | `cuda:0` or `cpu`. |
-| `--log-root` | `logs/rsl_rl` | Directory for new runs. |
-| `--resume` | none | Checkpoint file. Weights, optimizer, and the iteration counter are restored. A privileged resume also writes the schedule for that iteration and may restore height-scan settings via `apply_checkpoint_height_scan`. |
-
-PPO settings live in `src/walter_rl/rl/ppo.py`. The privileged teacher uses 10 steps per environment (`STEPS_PER_ITER` in `teacher_schedule.py`, 1 s at 10 Hz), entropy coefficient `0.005`, discount `0.99**5` (about 0.951), GAE lambda `0.95**5` (about 0.774), a Gaussian actor, actor and critic widths `(512, 256, 128)`, and `PrivilegedTeacherModel` (`latent_dim` 32, encoder `(256, 128)`). The 17-D student config (`teacher_ppo_runner_cfg`) uses 64 steps, the same entropy, discount `0.99`, GAE `0.95`, and the narrower actor `(256, 128, 64)` with critic `(512, 256, 128)`. The state-machine runner uses 24 steps at 10 Hz, entropy `0.003`, discount `0.99`, GAE `0.95`, and a Beta actor on `[-1, 1]`. All three use 5 epochs, 4 minibatches, adaptive Adam at `1e-3`, and clip `0.2`. The logger is TensorBoard.
-
-#### Privileged teacher
-
-`walter_fs_privileged_teacher_env_cfg` builds the scene. Physics is 5 ms with decimation 20, so the policy runs at 10 Hz. The waist is welded. Knees are a velocity target; wheels are a velocity target.
-
-The actor observation group `proprio` is noisy. `proprio_clean` is the same terms without noise, for the critic. `privileged` is clean and is not shown to a deployed student:
-
-| Group | Terms |
-| --- | --- |
-| `proprio` / `proprio_clean` | twist command, projected gravity, IMU gyro, hip position, knee sin/cos, hip/knee/wheel joint velocity, motor torque divided by rated torque (actor noise ±0.01), last action |
-| `privileged` | body linear velocity, forward height scan, eight wheel-ground contact flags, eight contact forces divided by `101.46 * 9.81` N, and a 6-D physics vector (friction, mass scale, COM x/y/z, effort scale) |
-
-The height scan is yaw-aligned on `back_torso`, 1.3 m by 0.6 m at 0.05 m spacing. The front ray is 0.5 m past the nose and the rear ray sits just behind the rear face. Heights are clipped to ±1 m.
-
-Reward weights on this scene:
-
-| Term | Weight |
-| --- | --- |
-| Forward tracking | `2.0` |
-| Yaw tracking | `1.0` |
-| Upright | `-1.0` |
-| Wheel contact | `1.0` |
-| Wheel-wheel collision | `-1.0` |
-| Cost of transport | scheduled `0` → `0.1` (the term itself returns the negative cost) |
-| Action rate | `-0.01` |
-| Motor torque | `-1.0e-4` |
-| Roll and pitch rate | `-0.01` |
-| Torso contact | `-1.0` |
-| Wheel slip while in contact | `-0.05` |
-
-Upright is `1 + g_z` on the torso: `0` when level, `1` on its side, and `2` inverted. Wheel contact is the fraction of the eight wheels on the ground, so eight of eight is `1` before the weight.
-
-`mechanical_power` and `cost_of_transport_metric` are logged and are not added into the return. Cost of transport is `P_mech / (m g max(||v_cmd_xy||, 0.1))`.
-
-Phase A overwrites each environment's terrain column with flat or wave and restores the assigned column once, at iteration 300. Bump and stair spawns are yawed along tile +x so the robot meets the features head-on.
-
-#### Student environment
-
-`TeacherStudentEnv` snapshots `FullBodyPdController.act()` before physics. On a closed forward-scan match gate the stored target is that reactive action. On an open gate the stored target is the same command with tumble forced on. Training steps the decoded student action. `follow_teacher` steps the stored 16-D target and skips the decode, which is how `eval_cells.py` plays the PD teacher.
-
-The 17-D layout is hips `[0:4]`, wheels `[4:12]`, `drive_state` at index 12, knees `[13:17]`. `track_teacher` is an exponential match of the stored action at weight `1` and `std = 1`. `predictive_knee_tumble` pays `2.0` for knee spin when an upward step is still ahead. `drive_state_rate_l2` (`-0.05`) and `drive_state_outside_band` (`-0.2`) charge the raw `drive_state` sample. `reverse_drive` (`-5.0`) charges squared backward speed while the command is forward. `teacher_action_mse` is a metric, not a reward. Forward tracking (`2.0`) plus yaw tracking (`1.0`) stays above the match weight, which `scripts/check_teacher_reward.py` asserts.
-
-Actor and critic on this scene see the state-machine scan layout: a front height grid on the head and a rear grid on the torso, each 1 m × 1 m. The previous-action term is the 17-D student command. Neither network gets the privileged critic extras.
 
 #### Playback CLI
 
-| Flag | Default | Choices / meaning |
+| Flag | Default | Meaning |
 | --- | --- | --- |
-| `--policy` | `pd` | `play.py` only. `pd` or `checkpoint`. |
-| `--checkpoint` | none | Required with `--policy checkpoint`. A `model_*.pt` file from an rsl-rl run. |
-| `--teacher` | off | `play.py` only. Force the 17-D student loader. A `walter_fs_teacher` path selects it unless the path also contains `walter_fs_privileged_teacher`. |
-| `--task` | `flat` | `flat`, `rough`, `rough-test`, `stairs`, `teacher`, `course`. A privileged checkpoint with `--task` omitted uses `teacher`. |
-| `--num-envs` | `1` | Number of parallel environments. |
+| `--checkpoint` | required | A `model_*.pt` file from a `walter_fs_privileged_teacher` run. |
+| `--task` | `teacher` when omitted | `flat`, `rough`, `rough-test`, `stairs`, `teacher`, `course`. |
+| `--num-envs` | `1` | Parallel environments. |
 | `--viewer` | `viser` | `viser` (browser) or `native` (MuJoCo passive viewer). |
-| `--payload` | none | Rigid mass welded to the torso top. `rider` is a 75 kg seated human. Used by the PD and smooth-tumble scripts. |
 
 | Task | Scene |
 | --- | --- |
 | `flat` | Infinite plane. |
-| `rough` | Training grid used by the state machine and the 17-D student. Stairs run from 0.06 m to 0.22 m over 10 rows. |
-| `rough-test` | Shared rough mix on every third difficulty row, with stair step heights scaled by 1.5. Evaluation grid for cell clips and the state machine. |
+| `rough` | Rough training mix. Stairs run from 0.06 m to 0.22 m over 10 rows, plus slopes, waves, noise, and a cube column. |
+| `rough-test` | Shared rough mix on every third difficulty row, with stair step heights scaled by 1.5. |
 | `stairs` | Flat (15%) plus pyramid and inverse-pyramid stairs (6–18 cm). |
-| `teacher` | The privileged teacher's 8×10 speed-bump grid: flat, waves, round and square bumps, both stair pyramids, rough, and cubes. |
-| `course` | One lane: flat run-up, 10 cm waves, a 15 cm box bump, then four 12 cm stair risers up and back down. Playback commands 1 m/s straight ahead. |
+| `teacher` | The teacher's 8×10 grid: flat, waves, round and square bumps, both stair pyramids, rough, and cubes. |
+| `course` | One lane: flat run-up, 10 cm waves, a box bump two wheel radii tall (22 cm), then four stair risers of the same height up and back down. Playback commands 1 m/s straight ahead. |
 
-Play mode (`play=True`) uses a very long episode, disables observation noise and pushes, and turns the terrain curriculum off for the run. The privileged play config also randomizes the tile on reset.
+Play mode (`play=True`) uses a very long episode, disables observation noise and pushes, and turns the terrain curriculum off. The teacher play config also randomizes the tile on reset.
 
-In the Viser **Twist** folder during PD or smooth-tumble playback:
+## 4. Defaults
 
-1. Check **Enable** so the sliders override the sampled velocity command.
-2. Set **lin_vel_x** for forward speed and **ang_vel_z** for yaw rate. Lateral speed is locked at zero.
-3. Check **Tank Mode** to apply **hip_angle** and **knee_angle**. It starts unchecked. Unchecked, both commands are zero and the sliders keep their values. **hip_angle** is degrees; positive points the front hips forward and the rear hips backward. **Flip front hip** reverses the front hip and front knee zeros. **knee_angle** is degrees and shifts the knee zero; positive lowers the front inner wheels. With Tank Mode on, the rear zero moves the other way, so positive raises the rear inner wheels.
-4. Leave **Tumbling** checked so the stall integral runs. The motors tab shows **lin vel integral (m)**. Unchecked, the integral is cleared and the knees stay on the roll pose.
-5. Leave **Orientation** checked to level pitch and roll. Unchecked, those errors are treated as zero.
-6. **Rated torque cap** and **Rated speed cap** hold the DC motors on the continuous ratings. Both start unchecked, so the peak torque envelope and the no-load speed corner stay in use.
-7. Keyboard: **I** / **K** step forward speed, **J** / **L** step yaw rate. **Zero** clears the velocity sliders and the pose sliders.
+There is no `.env` file. The numbers below are what the builders use when training is launched without `--config`. The panel copies them into `logs/panel/active.json` and can change any of them. Two environment variables are read by mjlab.
 
-#### Controller gains
+PPO settings live in `src/walter_rl/rl/ppo.py`. The teacher uses 50 steps per environment (`STEPS_PER_ITER` in `teacher_schedule.py`), entropy coefficient `0.005`, discount `0.99`, GAE lambda `0.95`, a Gaussian actor, actor and critic widths `(512, 256, 128)`, and `PrivilegedTeacherModel` (`latent_dim` 32, encoder `(256, 128)`). Training uses 5 epochs, 4 minibatches, adaptive Adam at `1e-3`, and clip `0.2`. The logger is TensorBoard.
 
-Edit `src/walter_rl/control/full_body_pd/gains.py` for the PD inner loop, and `src/walter_rl/control/smooth_tumble/gains.py` for the smooth-tumble player. Angles are radians, rates are rad/s, and linear speeds are m/s. Hip, knee, and waist actuator gains are applied when the environment is built, so restart the process after changing them.
+### Privileged teacher
 
-| Group | Role | Notable defaults |
-| --- | --- | --- |
-| `PitchGains` | Level torso pitch with hip splay | `kp=6`, `kd=0.4` |
-| `RollGains` | Drop the downhill inner wheels | `kp=8`, `kd=0.5`, `q_max=π/2` |
-| `VelocityGains` | Track forward speed on all eight wheels | `kp=15`, `full_speed_command=10` m/s, `wheel_radius=0.11` m |
-| `YawRateGains` | Skid-steer from `ang_vel_z` | `kp=5`, half-width `0.32` m, yaw limit `2.5` rad/s |
-| `TumbleGains` | Stall integral, then knee spin | `threshold=0.2` m, `release=0.1` m, `rate=3` rad/s, `wheel_speed=0` |
-| `WaistGains` | Hold `head_joint` at zero | `kp=2000`, `kd=50`, effort `288` N·m |
+`walter_fs_privileged_teacher_env_cfg` builds the scene. Physics is 5 ms with decimation 4, so the policy runs at 50 Hz. The waist is held at zero by a joint equality.
 
-The student knee spin uses `TumbleGains.rate` (3 rad/s) scaled by `drive_state`. The privileged teacher does not call that latch. Its knees are the relative position action.
+Actions, in order:
 
-#### Environment variables
+| Slice | Command |
+| --- | --- |
+| `[0:4]` | Hip position, scale ±70 deg, position PD. Hip stiffness is 800 N·m/rad and hip damping is 100 N·m·s/rad so wheel torque does not fold a thigh. |
+| `[4:8]` | Knee sin pose. Each action is clipped to `[0, 1]` and equals `-sin` of the world shin angle. 0 is horizontal, 1 lifts the forward wheel. Front-left and back-right knee axes point along -Y, so that lift is a positive joint angle on those two. Knee stiffness is 80 N·m/rad. |
+| `[8]` | Knee tumble. Above a raw action of 2, every knee spins at `(raw - 2) * 6` rad/s and the sin pose is ignored. When the action falls through 2, each knee keeps turning forward at 3 rad/s until `hip + knee` crosses that knee's commanded angle or that angle plus 180°, then the sin pose returns. Knee damping is 40 N·m·s/rad. |
+| `[9:11]` | Wheel velocity, one command for the four left axles and one for the four right. Scale is 30 rad/s per unit action. Locked bump tiles write a zero velocity target. |
+
+The actor group `proprio` and the critic group `proprio_clean` are the same clean terms. `privileged` is clean as well:
+
+| Group | Terms |
+| --- | --- |
+| `proprio` / `proprio_clean` | twist command, projected gravity, IMU gyro, hip position, knee sin/cos, hip/knee/wheel joint velocity, motor torque divided by rated torque, last action. Joint position is off unless the panel turns it on. Gyro, joint velocity, torque, and last action each keep a 0.4 s history (21 samples at 50 Hz, oldest first). |
+| `privileged` | body linear velocity, forward height scan, eight wheel-ground contact flags, eight contact forces divided by `101.46 * 9.81` N, and a 6-D physics vector (friction, mass scale, COM x/y/z, effort scale) |
+
+The height scan is yaw-aligned on `back_torso`, 1.3 m by 0.6 m at 0.05 m spacing. The front ray is 0.5 m past the nose. Heights are clipped to ±1 m. An older checkpoint that expects the 1.0 m by 0.6 m grid is swapped in by `apply_checkpoint_height_scan` when the overlay still has the default layout.
+
+Reward weights:
+
+| Term | Weight |
+| --- | --- |
+| Forward tracking | `2.0` |
+| Yaw tracking | `1.5` |
+| Nominal ride height | `0.2` |
+| Upright | `-1.0` |
+| Wheel contact | `1.5` |
+| Wheel-wheel collision | `-1.0` |
+| Cost of transport | scheduled `0` → `0.25` (the term itself returns the negative cost) |
+| Action rate | `-0.1` |
+| Motor torque | `-1.0e-4` |
+| Roll and pitch rate | `-0.01` |
+| Torso contact | `-0.5` |
+| Wheel slip while in contact | `-0.5` |
+| Body roll | `-2.0` |
+| Tumble climb | `0.15` |
+
+Upright is `1 + g_z` on the torso: `0` when level, `1` on its side, and `2` inverted. Wheel contact is the fraction of the eight wheels on the ground. Torso contact is `min(1, (F / 25 N)²)`. Tumble climb returns the raw tumble action, capped at 2, when the column is stairs or a speed bump, the forward command is above 0.2 m/s, and body forward speed is below 0.15 m/s. Every other state returns 0.
+
+`mechanical_power`, `cost_of_transport_metric`, `hip_inward`, and `body_roll_l2` are also logged as metrics. The first two are not added into the return. Cost of transport is `P_mech / (m g max(||v_cmd_xy||, 0.1))`.
+
+Phase A overwrites each environment's terrain column with flat or wave and restores the assigned column once, at iteration 300. Bump and stair spawns are yawed along tile +x so the robot meets the features head-on.
+
+### Environment variables
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `MUJOCO_GL` | `egl` on Linux | Rendering backend. mjlab sets this before MuJoCo imports. Use `osmesa` on machines without EGL, or `glfw` for a windowed GL context. |
 | `MJLAB_WARP_QUIET` | unset (`0`) | Set to `1`, `true`, or `yes` to hide Warp kernel compile logs. |
 
-## 3. File Explanations (Directory Structure)
+## 5. Layout
 
 ```text
 walter-teacher-student/
@@ -289,33 +269,31 @@ walter-teacher-student/
 ├── uv.lock
 ├── README.md
 ├── SIMULATION.md
-├── RL Manual.md
 ├── scripts/
 │   ├── train.py
 │   ├── play.py
-│   ├── play_pd.py
-│   ├── play_smooth_tumble.py
 │   ├── panel.py
 │   ├── eval_teacher.py
 │   ├── eval_course.py
-│   ├── eval_cells.py
-│   ├── eval_state_machine.py
+│   ├── diagnose_train.py
 │   ├── check_teacher_schedule.py
-│   ├── check_teacher_reward.py
+│   ├── check_panel_config.py
 │   └── check_knee_velocity.py
 ├── src/walter_rl/
 │   ├── assets/
 │   │   ├── motor_models/
-│   │   ├── payloads/
 │   │   └── walter_fs/
-│   ├── control/
-│   │   ├── full_body_pd/
-│   │   └── smooth_tumble/
 │   ├── panel/
+│   │   ├── index.html
+│   │   ├── server.py
+│   │   ├── overlay.py
+│   │   ├── commands.py
+│   │   ├── jobs.py
+│   │   ├── catalog.py
+│   │   ├── reward_curve.py
+│   │   └── tensorboard_sidecar.py
 │   ├── rl/
 │   │   ├── privileged_actor.py
-│   │   ├── teacher_env.py
-│   │   ├── state_machine_env.py
 │   │   ├── vecenv.py
 │   │   ├── ppo.py
 │   │   ├── checkpoint_kind.py
@@ -323,6 +301,7 @@ walter-teacher-student/
 │   ├── tasks/velocity/
 │   │   ├── mdp/
 │   │   │   ├── teacher_schedule.py
+│   │   │   ├── knee_actions.py
 │   │   │   ├── speed_bump.py
 │   │   │   ├── course.py
 │   │   │   ├── wheel_lock.py
@@ -332,105 +311,51 @@ walter-teacher-student/
 │   │   └── config/walter_fs/env_cfgs.py
 │   └── viewer/
 ├── logs/rsl_rl/          # PPO checkpoints and TensorBoard (gitignored)
+├── logs/panel/           # armed overlay, launch memory, presets (gitignored)
 └── mjlab/
 ```
 
 `.venv/` is the local uv environment and is omitted above.
 
-### Component Breakdown
-
-- **`pyproject.toml`** — Package `walter_rl` 0.1.0. Depends on the local `mjlab` checkout, `rsl-rl-lib` 5.4.2, TensorBoard, and `tensordict`.
-- **`uv.lock`** — Locked dependency graph, including PyTorch, MuJoCo, Warp, Viser, and rsl-rl.
-- **`scripts/train.py`** — Privileged PPO entry point (`--teacher` required). Hooks course clips every 500 iterations.
-- **`scripts/eval_teacher.py`** — Headless roll of a privileged checkpoint. Prints flat tracking, bump crossings, knee speed, and rollovers.
-- **`scripts/eval_course.py`** — Records a short `course` clip for a privileged or 17-D student checkpoint.
-- **`scripts/play.py`** — PD playback, or a privileged or 17-D student checkpoint. The path marker selects the loader.
-- **`scripts/play_pd.py`** — PD playback only.
-- **`scripts/play_smooth_tumble.py`** — Smooth-tumble playback. Hips cancel the knee's ride-height change while tumbling.
-- **`scripts/panel.py`** — Browser panel on port 8765. One child process at a time.
-- **`scripts/eval_cells.py`** — One rough-test cell for the PD teacher or a 17-D student checkpoint. Writes a clip and `frames.csv`.
-- **`scripts/eval_state_machine.py`** — Legacy rough or rough-test cells for the 2-D state-machine policy (needs `walter_fs_state_machine_env_cfg`, which is not in `env_cfgs.py` at present).
-- **`scripts/check_teacher_schedule.py`** — Asserts the cost-of-transport knots `(0, 0)`, `(1500, 0.05)`, `(3000, 0.1)` and a sample of speed-bump heights.
-- **`scripts/check_teacher_reward.py`** — Short rollout that checks the 17-D match term prefers the PD action over zeros, and that the match weight stays below forward plus yaw tracking.
+- **`scripts/train.py`** — Privileged PPO. Applies `--config` when given. Hooks course clips every 500 iterations. Writes `overlay.json` and `layout.json` into the run folder.
+- **`scripts/play.py`** — Privileged checkpoint on a chosen scene. Restores the run overlay when `overlay.json` is present.
+- **`scripts/eval_teacher.py`** — Headless roll. Prints flat tracking, bump crossings, knee speed, and rollovers.
+- **`scripts/eval_course.py`** — Records a short `course` clip.
+- **`scripts/panel.py`** — Browser panel on port 8765, plus TensorBoard on port 6006. One child process at a time.
+- **`scripts/diagnose_train.py`** — One-step profile of contacts, sensors, and the train-step split.
+- **`scripts/check_teacher_schedule.py`** — Asserts the cost-of-transport knots `(0, 0)`, `(1500, 0.1)`, `(3000, 0.25)` and a sample of the fallback speed-bump heights.
+- **`scripts/check_panel_config.py`** — Asserts the overlay defaults match the builders, and that one edit does not leak into another field.
 - **`scripts/check_knee_velocity.py`** — Smoke test that a knee can spin continuously on a round speed bump while wheels are velocity-locked.
-- **`SIMULATION.md`** — Path from the MJCF through mjlab and MuJoCo Warp to a DC-motor torque and the PD loops.
-- **`RL Manual.md`** — Older manual. It still describes a flat 16-D student as the default and a match weight of 0.5. This README matches the code.
-- **`src/walter_rl/rl/privileged_actor.py`** — `PrivilegedTeacherModel`. Separate running normalizers, ELU encoder to 32-D, then the policy MLP. The latent is not normalized again.
-- **`src/walter_rl/rl/teacher_env.py`** — 17-D student. Stores the scan-conditioned PD target, decodes `drive_state`, and can step the teacher when `follow_teacher` is set.
-- **`src/walter_rl/rl/ppo.py`** — `privileged_teacher_ppo_runner_cfg`, `teacher_ppo_runner_cfg`, and `state_machine_ppo_runner_cfg`.
-- **`src/walter_rl/rl/checkpoint_kind.py`** — Path markers `walter_fs_privileged_teacher` and `walter_fs_teacher`.
-- **`src/walter_rl/rl/vecenv.py`** — rsl-rl 5.4 adapter. `TeacherStudentVecEnv` reports 17 actions. `StateMachineVecEnv` reports 2.
-- **`src/walter_rl/tasks/velocity/mdp/teacher_schedule.py`** — Phase bounds, `cot_weight`, and `terrain_columns_unlocked`. `STEPS_PER_ITER` is 10 and must match `privileged_teacher_ppo_runner_cfg`.
-- **`src/walter_rl/tasks/velocity/mdp/speed_bump.py`** — Round heightfield and square box speed bumps, with per-row heights and bump-center queries.
-- **`src/walter_rl/tasks/velocity/mdp/curriculums.py`** — Row promotion, the phase-A column gate, the COT weight write, and the bump-crossing gate.
-- **`src/walter_rl/tasks/velocity/config/walter_fs/env_cfgs.py`** — Scene, command, reward, and observation builders, including `walter_fs_privileged_teacher_env_cfg` and `walter_fs_teacher_env_cfg`.
-- **`src/walter_rl/control/full_body_pd/`** — Pitch, roll, wheel speed, yaw, integral tumble, and the external tumble latch the student target uses.
-- **`src/walter_rl/panel/`** — Local HTTP server, `index.html`, allowlisted commands, and a single job supervisor.
-- **`src/walter_rl/assets/`** — MJCF, CubeMars motor models, and the `rider` payload. Motor curves are documented in [`src/walter_rl/assets/motor_models/README.md`](src/walter_rl/assets/motor_models/README.md).
-- **`mjlab/`** — Vendored simulation library (version 1.6.0): manager-based RL env, MuJoCo Warp sim, terrain generator, and the Viser and native viewers.
+- **`src/walter_rl/panel/overlay.py`** — Field schema, preset files, and the function that writes an overlay onto a fresh teacher config.
+- **`src/walter_rl/panel/jobs.py`** — Single job supervisor and the reward series shown on the page.
+- **`src/walter_rl/rl/privileged_actor.py`** — `PrivilegedTeacherModel`. Separate running normalizers, ELU encoder to 32-D, then the policy MLP.
+- **`src/walter_rl/rl/ppo.py`** — `privileged_teacher_ppo_runner_cfg`.
+- **`src/walter_rl/rl/vecenv.py`** — rsl-rl 5.4 adapter.
+- **`src/walter_rl/tasks/velocity/mdp/teacher_schedule.py`** — Phase bounds, `cot_weight`, and `terrain_columns_unlocked`. `STEPS_PER_ITER` is 50.
+- **`src/walter_rl/tasks/velocity/mdp/knee_actions.py`** — Knee sin pose and the shared tumble speed.
+- **`src/walter_rl/tasks/velocity/mdp/wheel_lock.py`** — Left and right wheel commands broadcast to the eight axles.
+- **`src/walter_rl/tasks/velocity/config/walter_fs/env_cfgs.py`** — `walter_fs_privileged_teacher_env_cfg`, plus the scene, reward, and observation builders it uses.
+- **`src/walter_rl/assets/walter_fs/waist.py`** — Waist equality and the hip servo used by the teacher plant.
+- **`src/walter_rl/assets/`** — MJCF and CubeMars motor models. Motor curves are in [`src/walter_rl/assets/motor_models/README.md`](src/walter_rl/assets/motor_models/README.md).
+- **`mjlab/`** — Vendored simulation library (version 1.6.0).
 
-## 4. Developer Notes
+## 6. Developer notes
 
-### System Architecture
+The privileged teacher starts from the rough velocity scene, then replaces terrain, sensors, observations, rewards, events, curriculum, and the knee and wheel actions. `OnPolicyRunner` builds `PrivilegedTeacherModel` from the actor class string `walter_rl.rl.privileged_actor:PrivilegedTeacherModel`. Observation groups are `actor: [proprio, privileged]` and `critic: [proprio_clean, privileged]`.
 
-The code splits into four layers.
-
-**Robot description.** `get_spec()` loads `walter_fs.xml` and prepares it for mjlab. `get_walter_fs_robot_cfg()` returns an `EntityCfg` whose articulation is three DC motor groups from `motor_models`: position servos on `.*_thigh_joint` and `.*_thigh_shin_joint`, and a velocity servo on `.*wheel_joint`. Ratings and the torque-speed curve are documented in [`src/walter_rl/assets/motor_models/README.md`](src/walter_rl/assets/motor_models/README.md). The documented robot mass in the asset note is **103.73 kg**. The privileged contact-force channel and `_ROBOT_MASS_KG` use **101.46 kg** so that channel does not move when the asset mass changes.
-
-**Privileged teacher.** `walter_fs_privileged_teacher_env_cfg` starts from the rough scene, then replaces terrain, sensors, observations, rewards, events, and curriculum. The policy steps a 16-D action through mjlab's action manager. There is no `TeacherStudentEnv` wrapper on this path, and there is no `track_teacher` term. `OnPolicyRunner` builds `PrivilegedTeacherModel` from the actor `class_name` string `walter_rl.rl.privileged_actor:PrivilegedTeacherModel`. Observation groups are `actor: [proprio, privileged]` and `critic: [proprio_clean, privileged]`.
-
-**Student.** `TeacherStudentEnv` subclasses `ManagerBasedRlEnv` because rewards run after `sim.step`. A teacher queried inside the reward would see the next state. `step` records the PD action first, then applies the decoded student action or the stored target. `TeacherStudentVecEnv` tells rsl-rl the action dimension is 17. The plant the simulator steps is still 16-D.
-
-**Inner controller.** `FullBodyPdController.act()` is the PD teacher and the playback policy. It fills one action row per environment: pitch PD on the hips, roll PD on the knees, the stall-integral tumble gate, wheel speed plus yaw, and a zero waist command. `set_tumble_command` and `overlay_forced_tumble` replace the integral gate with an external mask. The state-machine trainer uses that latch. The privileged teacher does not.
-
-Simulation steps run in PyTorch on the device chosen by the script. The native viewer copies one environment's state back to CPU `MjData`. Viser renders through `mjviser`.
-
-### Development Setup
-
-Install the editable checkout and run a short privileged-teacher train or a play script:
+A short check and a short train:
 
 ```bash
 uv sync
-uv run python scripts/train.py --teacher --num-envs 8 --max-iterations 2
-uv run python scripts/play_pd.py --task flat --num-envs 1
-```
-
-`uv sync` installs both packages in editable mode (`walter_rl` from `src/`, `mjlab` from `mjlab/`). Changes under `src/walter_rl` and `mjlab/src/mjlab` apply on the next process start. Warp compiles kernels on first launch; set `MJLAB_WARP_QUIET=1` to suppress that log.
-
-There is no database and no separate compile step. For a headless PD check that does not open a viewer, construct `make_pd_env(..., play=False)` and call `policy` once, then `env.close()`.
-
-### Testing
-
-This repository has no `tests/` directory and no pytest dependency. Two scripts check the teacher stack by running it:
-
-```bash
 uv run python scripts/check_teacher_schedule.py
-uv run python scripts/check_teacher_reward.py
-uv run python scripts/check_knee_velocity.py
+uv run python scripts/check_panel_config.py
+uv run python scripts/train.py --num-envs 8 --max-iterations 2
 ```
 
-`check_teacher_schedule.py` exits non-zero when a cost-of-transport knot or a listed bump height is wrong. `check_teacher_reward.py` needs a GPU or CPU MuJoCo rollout of two environments. It checks that the PD action scores the match term higher than zeros.
+`uv sync` installs both packages in editable mode (`walter_rl` from `src/`, `mjlab` from `mjlab/`). Warp compiles kernels on first launch; set `MJLAB_WARP_QUIET=1` to suppress that log.
 
-`eval_teacher.py` and `eval_cells.py` are evaluation scripts, not unit tests. Privileged checkpoints load in `eval_teacher.py` and in `play.py`. 17-D student checkpoints load in `eval_cells.py` and in `play.py`. The two checkpoint kinds are not interchangeable.
+This repository has no `tests/` directory. `check_teacher_schedule.py` exits non-zero when a cost-of-transport knot or a listed fallback bump height is wrong. `check_panel_config.py` exits non-zero when a panel default drifts from the builders. `check_knee_velocity.py` builds one environment and checks that a knee can wind through more than one turn. `eval_teacher.py` is an evaluation script, not a unit test.
 
-### Contributing & Future Work
+Student PPO is not implemented in `scripts/train.py` or the panel yet. The documented robot mass in the asset note is **103.73 kg**. The privileged contact-force channel uses **101.46 kg** so that channel does not move when the asset mass changes.
 
-There is no `CONTRIBUTING` guide. A practical change is a focused edit plus a short teacher smoke run:
-
-1. Fork or branch from [https://github.com/DurstBuilds/walter-teacher-student](https://github.com/DurstBuilds/walter-teacher-student).
-2. Keep the phase knots in `teacher_schedule.py`. Keep scene layout and reward weights in `env_cfgs.py`.
-3. Run `uv run python scripts/check_teacher_schedule.py` and `uv run python scripts/train.py --teacher --num-envs 8 --max-iterations 2`.
-4. Open a pull request against the `walter-teacher-student` branch (default integration branch on origin).
-
-Limits visible from the current tree:
-
-- Student PPO is not implemented in `scripts/train.py` or the panel yet. `teacher_ppo_runner_cfg` and `TeacherStudentEnv` are used by playback, `eval_cells.py`, `eval_course.py`, and `check_teacher_reward.py`.
-- `scripts/eval_state_machine.py` and `StateMachineEnv` remain for reference; scene builders in `env_cfgs.py` must be restored before that eval path runs again.
-- `RL Manual.md` still describes the flat velocity student as the default, with a teacher match weight of 0.5. `TRACK_TEACHER_WEIGHT` in `env_cfgs.py` is `1`.
-- `src/walter_rl/tasks/__init__.py`, `src/walter_rl/control/__init__.py`, and the root `pyproject.toml` description still read like a PD-only playback package.
-- `mjlab/src/mjlab/utils/lab_api/math.py` and `mjlab/src/mjlab/utils/spec.py` each contain an upstream note to double-check a quaternion product and a spec helper. Those are inside the vendored library.
-- No `LICENSE` file, CI, or pytest suite is checked in. Do not commit `logs/`, `.venv/`, or compiled `__pycache__` artifacts.
-
-### License
-
-No `LICENSE` file is present. Add one before public redistribution; until then, treat the repository as private / all rights reserved by the owner.
+No `LICENSE` file is present. Do not commit `logs/`, `.venv/`, or compiled `__pycache__` artifacts.

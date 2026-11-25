@@ -1,2 +1,2 @@
-"""Full-scale Walter velocity scenes for the PD controller.
+"""Full-scale Walter velocity scenes for the privileged teacher.
 """

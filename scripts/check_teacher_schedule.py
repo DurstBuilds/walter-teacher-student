@@ -9,7 +9,7 @@ from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.tasks.velocity.mdp.speed_bump import bump_height
 from walter_rl.tasks.velocity.mdp.teacher_schedule import STEPS_PER_ITER, cot_weight
 
-_COT_KNOTS = ((0, 0.0), (1500, 0.05), (3000, 0.1))
+_COT_KNOTS = ((0, 0.0), (1500, 0.1), (3000, 0.25))
 _BUMP_ROWS = {
   0: 0.022,
   1: 0.044,

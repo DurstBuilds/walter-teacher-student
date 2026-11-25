@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "walter_rl"
 version = "0.1.0"
-description = "Privileged PPO teacher, 17-D student env, and full-body PD playback for full-scale WaLTER."
+description = "Privileged PPO teacher for full-scale WaLTER, with a student trainer still to come."
 requires-python = ">=3.12,<3.14"
 dependencies = [
   "mjlab",

@@ -60,14 +60,30 @@ WHEEL_VELOCITY_GAIN = 15.0
 KNEE_ACTION_SCALE = 0.03
 # rad/s at action = 1. Same rate as the old 0.03 rad step, with no angle wrap.
 KNEE_VELOCITY_ACTION_SCALE = 6.0
-# Velocity servo, N·m·s/rad. Stiffness stays 0 so a position target cannot
-# wind the knee back after a full turn.
+# Velocity servo, N·m·s/rad. Tracks tumble speed once the pose error is zeroed.
 KNEE_VELOCITY_GAIN = 40.0
+# N·m/rad. Pose mode holds sin(hip + knee). Tumble zeroes the position
+# error and uses KNEE_VELOCITY_GAIN as the speed tracker.
+KNEE_POSE_STIFFNESS = 80.0
+# Raw tumble action above this starts a shared knee spin. Speed is
+# (raw - threshold) * KNEE_VELOCITY_ACTION_SCALE, so it is 0 at the threshold.
+# A standard-normal sample clears 2 only about 2% of the time.
+KNEE_TUMBLE_THRESHOLD = 2.0
+# Older callers still pass this. The coast starts as soon as the raw
+# action falls through KNEE_TUMBLE_THRESHOLD.
+KNEE_TUMBLE_HYSTERESIS = 0.5
+# rad/s. After the raw action falls through the threshold, each knee
+# keeps this forward speed until hip + knee crosses that knee's commanded
+# angle or that angle plus 180°.
+KNEE_TUMBLE_COAST_SPEED = 3.0
 WHEEL_ACTION_SCALE = 30.0
 
-# Hips are straight down at zero. ±70 deg is the mechanical stop, and the
-# position action uses that same range so a unit action can reach it.
+# Hips are straight down at zero. ±70 deg is the mechanical stop. The
+# position action only commands outward splay: negative on the front hips,
+# positive on the rear.
 HIP_ANGLE_LIMIT = math.radians(70.0)
+HIP_COMMAND_CLIP_FRONT = (-HIP_ANGLE_LIMIT, 0.0)
+HIP_COMMAND_CLIP_REAR = (0.0, HIP_ANGLE_LIMIT)
 # Knee is 0.180975 m below the hip. The wheel ellipsoid radius is 0.11 m.
 _LEG_DROP_M = 0.180975
 _WHEEL_RADIUS_M = 0.11

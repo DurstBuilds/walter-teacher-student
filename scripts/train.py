@@ -1,28 +1,27 @@
-"""Train a WaLTER FS velocity policy with PPO.
-
-Training runs the privileged 16-D PPO teacher (``--teacher``). That flag
-ignores ``--task``.
+"""Train the privileged WaLTER teacher with PPO.
 
 Examples:
-  python scripts/train.py --teacher --num-envs 8 --max-iterations 2
-  python scripts/train.py --teacher --num-envs 4096 --max-iterations 500
+  python scripts/train.py --num-envs 8 --max-iterations 2
+  python scripts/train.py --num-envs 4096 --max-iterations 500
   python scripts/train.py --resume logs/rsl_rl/.../model_500.pt --max-iterations 500
 
 New runs write under ``logs/rsl_rl``. Pass ``--log-root`` to put them
 somewhere else. Checkpoints load through ``--resume`` with an explicit path.
+``--config`` applies a panel overlay after the scene is built. ``--run-name``
+is the suffix after today's date, as in ``2026-11-19_name``. Without it,
+the folder is ``YYYY-MM-DD_HH-MM-SS``.
 
 ``--resume`` loads the weights, optimizer, and iteration counter.
 ``--max-iterations`` is how many additional updates to run. The new
-checkpoints go in a fresh timestamp directory under the log root.
+checkpoints go in a new ``YYYY-MM-DD_name`` directory under the log root.
 
-``--task`` matches playback: ``flat``, ``rough``, ``rough-test``, and
-``stairs``. The default is ``flat``. Scalars are written as TensorBoard
-events in the run log directory. View them with
-``uv run tensorboard --logdir logs/rsl_rl``.
+Scalars are written as TensorBoard events in the run log directory. View
+them with ``uv run tensorboard --logdir logs/rsl_rl``.
 
-Every 500 iterations, ``scripts/eval_course.py`` records a course clip of
-at most 15 seconds into ``eval_vids`` inside that run's log folder. Training
-stays paused through that clip and resumes only after the GPU is free.
+Every 500 iterations after the first, ``scripts/eval_course.py`` records a
+course clip of at most 15 seconds into ``eval_vids`` inside that run's log
+folder. Training stays paused through that clip and resumes only after the
+GPU is free.
 """
 
 from __future__ import annotations
@@ -31,7 +30,6 @@ import argparse
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 import torch
@@ -39,6 +37,18 @@ from rsl_rl.runners import OnPolicyRunner
 
 from mjlab.envs import ManagerBasedRlEnv
 
+from walter_rl.panel.overlay import (
+  OverlayError,
+  apply_env,
+  apply_ppo,
+  assert_resume_layout,
+  dated_run_folder,
+  default_overlay,
+  load_overlay,
+  matches_default_layout,
+  write_layout,
+  write_run_overlay,
+)
 from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.rl.vecenv import RslRlVecEnvWrapper
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
@@ -53,29 +63,26 @@ _GPU_POLL_S = 0.25
 _GPU_FREE_SLACK_BYTES = 256 * 1024 * 1024
 
 _DEFAULT_LOG_ROOT = Path("logs/rsl_rl")
-_TASKS = ("flat", "rough", "rough-test", "stairs")
 
 
 def main() -> None:
   """Build the selected scene and run PPO."""
   args = _parse_args()
   resume = _resume_checkpoint(args.resume)
-  device = _resolve_device(args.device)
-  if not args.teacher:
-    raise SystemExit(
-      "Training requires --teacher (privileged 16-D PPO). "
-      "State-machine configs were removed from env_cfgs.py."
-    )
-  if args.teacher_only_reward:
-    raise SystemExit(
-      "--teacher-only-reward does not apply to the privileged teacher."
-    )
-  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  overlay = _overlay_from_args(args)
   if resume is not None:
-    apply_checkpoint_height_scan(cfg, resume)
+    _check_resume_layout(resume, overlay)
+  device = _resolve_device(args.device)
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
   cfg.scene.num_envs = args.num_envs
   cfg.seed = 42
   _apply_command_ranges(cfg, args)
+  if overlay is not None:
+    _apply_overlay(cfg, overlay)
+  # A legacy checkpoint still needs its original scan. A custom layout
+  # already matched that checkpoint, so the swap would replace it.
+  if resume is not None and (overlay is None or matches_default_layout(overlay)):
+    apply_checkpoint_height_scan(cfg, resume)
   env = ManagerBasedRlEnv(cfg, device=device)
   _learn(
     env,
@@ -86,6 +93,9 @@ def main() -> None:
     args.log_root,
     clip_actions=None,
     kind="privileged",
+    overlay=overlay,
+    run_name=args.run_name,
+    record_eval_video=not args.skip_eval_video,
   )
 
 
@@ -99,6 +109,9 @@ def _learn(
   clip_actions: float | None,
   *,
   kind: str,
+  overlay: dict | None = None,
+  run_name: str | None = None,
+  record_eval_video: bool = True,
 ) -> Path:
   """Run PPO and return the directory that holds the checkpoints."""
   agent_cfg = privileged_teacher_ppo_runner_cfg(
@@ -106,30 +119,47 @@ def _learn(
     experiment_name=experiment_name,
     clip_actions=clip_actions,
   )
-  log_dir = log_root / experiment_name / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+  if overlay is not None:
+    _apply_ppo(agent_cfg, overlay)
+  log_dir = _log_dir(log_root, experiment_name, run_name)
   log_dir.mkdir(parents=True, exist_ok=True)
+  applied = overlay if overlay is not None else default_overlay()
+  write_layout(log_dir, applied)
+  write_run_overlay(log_dir, applied)
   wrapper_cls = RslRlVecEnvWrapper
   wrapped = wrapper_cls(env, clip_actions=agent_cfg["clip_actions"])
   runner = OnPolicyRunner(wrapped, agent_cfg, log_dir=str(log_dir), device=device)
   _load_resume(runner, resume)
   if kind == "privileged" and resume is not None:
-    _sync_teacher_schedule(env, runner.current_learning_iteration)
-  _attach_course_videos(runner, device)
+    _sync_teacher_schedule(
+      env,
+      runner.current_learning_iteration,
+      int(agent_cfg["num_steps_per_env"]),
+    )
+  _attach_course_videos(runner, device, enabled=record_eval_video)
   print(f"[INFO] Training on {device}. Logs: {log_dir}")
   runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
   env.close()
   return log_dir
 
 
-def _attach_course_videos(runner: OnPolicyRunner, device: str) -> None:
-  """Record a course clip whenever a saved iteration is a multiple of 500."""
+def _attach_course_videos(
+  runner: OnPolicyRunner, device: str, *, enabled: bool = True
+) -> None:
+  """Record a course clip when a saved iteration is a positive multiple of 500."""
+  if not enabled:
+    return
   original = runner.save
   recorded: set[int] = set()
 
   def save(path: str, infos: dict | None = None) -> None:
     original(path, infos)
     iteration = int(runner.current_learning_iteration)
-    if iteration % _COURSE_VIDEO_EVERY != 0 or iteration in recorded:
+    if (
+      iteration == 0
+      or iteration % _COURSE_VIDEO_EVERY != 0
+      or iteration in recorded
+    ):
       return
     recorded.add(iteration)
     _run_course_video(Path(path), device)
@@ -229,22 +259,28 @@ def _uses_cuda(device: str) -> bool:
   return device.startswith("cuda") and torch.cuda.is_available()
 
 
-def _sync_teacher_schedule(env: ManagerBasedRlEnv, iteration: int) -> None:
+def _sync_teacher_schedule(
+  env: ManagerBasedRlEnv,
+  iteration: int,
+  steps_per_iter: int,
+) -> None:
   """Line the COT weight and column gate up with a resumed PPO iteration.
 
   A new environment starts its step counter at zero. The schedule reads that
-  counter, so a resumed run would otherwise drop back to phase A.
+  counter, so a resumed run would otherwise drop back to phase A. The term
+  params carry a custom ramp when a config file set one.
   """
   from walter_rl.tasks.velocity.mdp.curriculums import (
     gate_phase_a_columns,
     write_cot_weight,
   )
-  from walter_rl.tasks.velocity.mdp.teacher_schedule import STEPS_PER_ITER
 
-  env.common_step_counter = iteration * STEPS_PER_ITER
-  write_cot_weight(env)
+  env.common_step_counter = iteration * steps_per_iter
+  cot = env.event_manager.get_term_cfg("cot_weight")
+  write_cot_weight(env, **cot.params)
+  gate = env.curriculum_manager.get_term_cfg("terrain_columns")
   ids = torch.arange(env.num_envs, device=env.device)
-  gate_phase_a_columns(env, ids)
+  gate_phase_a_columns(env, ids, **gate.params)
 
 
 def _resume_checkpoint(path: str | None) -> Path | None:
@@ -282,6 +318,52 @@ def _experiment_name() -> str:
   return "walter_fs_privileged_teacher"
 
 
+def _overlay_from_args(args: argparse.Namespace) -> dict | None:
+  """Load ``--config``, or None when training should keep the code defaults."""
+  if args.config is None:
+    return None
+  try:
+    return load_overlay(args.config)
+  except OverlayError as exc:
+    raise SystemExit(str(exc)) from exc
+
+
+def _check_resume_layout(resume: Path, overlay: dict | None) -> None:
+  """Refuse a resume whose network or observation shape does not match."""
+  try:
+    assert_resume_layout(resume, overlay if overlay is not None else default_overlay())
+  except OverlayError as exc:
+    raise SystemExit(str(exc)) from exc
+
+
+def _apply_overlay(cfg, overlay: dict) -> None:
+  """Apply the file, turning a config error into a process exit."""
+  try:
+    apply_env(cfg, overlay)
+  except OverlayError as exc:
+    raise SystemExit(str(exc)) from exc
+
+
+def _apply_ppo(agent_cfg: dict, overlay: dict) -> None:
+  """Apply PPO fields, turning a config error into a process exit."""
+  try:
+    apply_ppo(agent_cfg, overlay)
+  except OverlayError as exc:
+    raise SystemExit(str(exc)) from exc
+
+
+def _log_dir(log_root: Path, experiment_name: str, run_name: str | None) -> Path:
+  """Choose ``YYYY-MM-DD_name``. A blank name keeps the clock time."""
+  try:
+    folder = dated_run_folder(run_name)
+  except OverlayError as exc:
+    raise SystemExit(str(exc)) from exc
+  log_dir = log_root / experiment_name / folder
+  if log_dir.exists():
+    raise SystemExit(f"Run name already exists: {folder}")
+  return log_dir
+
+
 def _resolve_device(requested: str | None) -> str:
   """Use CUDA when it is available and the caller did not force CPU."""
   if requested is not None:
@@ -294,24 +376,9 @@ def _parse_args() -> argparse.Namespace:
   parser.add_argument("--num-envs", type=int, default=8)
   parser.add_argument("--max-iterations", type=int, default=2)
   parser.add_argument(
-    "--task",
-    choices=_TASKS,
-    default="flat",
-    help="Scene. Same choices as playback: flat, rough, rough-test, stairs.",
-  )
-  parser.add_argument(
-    "--teacher",
+    "--skip-eval-video",
     action="store_true",
-    help=(
-      "Train the privileged 16-D PPO teacher (required). Ignores --task."
-    ),
-  )
-  parser.add_argument(
-    "--teacher-only-reward",
-    action="store_true",
-    help=(
-      "Unused; only applied to the removed state-machine trainer."
-    ),
+    help="Do not pause training to record the course clip.",
   )
   parser.add_argument("--lin-vel-x-min", type=float, default=_TRAIN_LIN_VEL_X[0])
   parser.add_argument("--lin-vel-x-max", type=float, default=_TRAIN_LIN_VEL_X[1])
@@ -336,8 +403,19 @@ def _parse_args() -> argparse.Namespace:
     help=(
       "Checkpoint to continue from, including an older logs/rsl_rl file. "
       "--max-iterations counts additional updates. Logs go to a new "
-      "timestamp directory under --log-root."
+      "directory under --log-root."
     ),
+  )
+  parser.add_argument(
+    "--config",
+    type=Path,
+    default=None,
+    help="Panel overlay JSON. Omitted training keeps the code defaults.",
+  )
+  parser.add_argument(
+    "--run-name",
+    default=None,
+    help="Suffix after today's date. Blank uses the clock time.",
   )
   return parser.parse_args()
 

@@ -10,7 +10,6 @@ from mjlab.envs.mdp.observations import builtin_sensor, height_scan, joint_vel_r
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
 from walter_rl.assets.motor_models import get_motor
-from walter_rl.assets.walter_fs.walter_constants import continuous_effort_limit
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 _HIP_RATED_TORQUE_NM = get_motor("ak70_10_kv100").rated_torque_nm
@@ -54,12 +53,6 @@ def finite_joint_vel_rel(
   """Joint velocity with non-finite samples clamped to a bounded range."""
   velocity = joint_vel_rel(env, asset_cfg=asset_cfg)
   return torch.nan_to_num(velocity, nan=0.0, posinf=40.0, neginf=-40.0)
-
-
-def finite_height_scan(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
-  """Terrain height scan with missed or broken rays replaced by zero."""
-  heights = height_scan(env, sensor_name=sensor_name)
-  return torch.nan_to_num(heights, nan=0.0, posinf=1.0, neginf=0.0)
 
 
 def clipped_height_scan(
@@ -114,71 +107,6 @@ def joint_pos_sincos(
   )
 
 
-_JOINT_TORQUE_PATTERNS = (r".*_hip", r".*_knee")
-_WHEEL_TORQUE_PATTERNS = (r".*_axle\d",)
-
-
-def joint_torques(
-  env: ManagerBasedRlEnv,
-  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-) -> torch.Tensor:
-  """Hip and knee torque divided by each joint's continuous rating.
-
-  Order is every hip, then every knee, following the robot's joint order
-  inside each group. A motor at its continuous rating reads about ±1.
-  """
-  return _normalized_joint_torque(env, asset_cfg, _JOINT_TORQUE_PATTERNS)
-
-
-def wheel_torques(
-  env: ManagerBasedRlEnv,
-  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-) -> torch.Tensor:
-  """Wheel torque divided by each axle's continuous rating.
-
-  Order follows the robot's axle joints. A motor at its continuous rating
-  reads about ±1.
-  """
-  return _normalized_joint_torque(env, asset_cfg, _WHEEL_TORQUE_PATTERNS)
-
-
-def _normalized_joint_torque(
-  env: ManagerBasedRlEnv,
-  asset_cfg: SceneEntityCfg,
-  patterns: tuple[str, ...],
-) -> torch.Tensor:
-  """Joint-space actuator torque over the continuous joint rating."""
-  asset: Entity = env.scene[asset_cfg.name]
-  joint_ids, names = asset.find_joints(patterns, preserve_order=True)
-  torque = asset.data.qfrc_actuator[:, joint_ids]
-  scale = _continuous_joint_scale(env, names, torque)
-  return torch.nan_to_num(torque / scale, nan=0.0, posinf=1.0, neginf=-1.0)
-
-
-def _continuous_joint_scale(
-  env: ManagerBasedRlEnv,
-  names: list[str],
-  torque: torch.Tensor,
-) -> torch.Tensor:
-  """Continuous joint rating for ``names``, cached on the environment."""
-  key = "_joint_torque_obs_scale_" + ",".join(names)
-  scale = getattr(env, key, None)
-  if isinstance(scale, torch.Tensor) and scale.shape[-1] == torque.shape[-1]:
-    return scale
-  values = [_continuous_joint_rating(name) for name in names]
-  scale = torch.tensor(values, device=torque.device, dtype=torque.dtype)
-  setattr(env, key, scale)
-  return scale
-
-
-def _continuous_joint_rating(name: str) -> float:
-  """Datasheet continuous torque at the joint, including the external gear."""
-  rating = continuous_effort_limit((name,))
-  if rating is None or rating <= 0.0:
-    raise ValueError(f"No continuous joint torque rating for {name!r}.")
-  return rating
-
-
 def motor_torques(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -220,90 +148,6 @@ def _rated_torque_for_actuator(name: str) -> float:
   if "knee" in lowered or "shin" in lowered:
     return _KNEE_RATED_TORQUE_NM
   return _HIP_RATED_TORQUE_NM
-
-
-def last_policy_action(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Policy action applied on this step, shape ``(num_envs, 2)``.
-
-  Reset environments report zeros. The hip column is already mapped into
-  ``[0, 1]``. The state machine uses this term. The teacher student uses
-  ``teacher_policy_action`` instead.
-  """
-  action = getattr(env, "policy_action", None)
-  if not isinstance(action, torch.Tensor):
-    return torch.zeros(env.num_envs, 2, device=env.device)
-  return action
-
-
-# Hips, wheels, drive_state, and knee positions. Matches POLICY_ACTION_DIM.
-_TEACHER_POLICY_ACTION_DIM = 17
-
-
-def teacher_policy_action(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Stored teacher policy action, shape ``(num_envs, 17)``.
-
-  Unset and reset rows are zero. This is the vector the student output,
-  not the 16-D plant command in ``last_action``.
-  """
-  action = getattr(env, "policy_action", None)
-  width = _TEACHER_POLICY_ACTION_DIM
-  if not isinstance(action, torch.Tensor) or action.shape[-1] != width:
-    return torch.zeros(env.num_envs, width, device=env.device)
-  return action
-
-
-def terrain_level(
-  env: ManagerBasedRlEnv,
-  column_slots: int = 8,
-) -> torch.Tensor:
-  """One-hot terrain column plus the row scaled to ``[0, 1]``.
-
-  ``column_slots`` is fixed across state-machine scenes so critic weights
-  from a ``rough`` run load on ``rough-test``, flat, or stairs playback.
-  Unused one-hot entries stay zero when the scene has fewer columns.
-  """
-  out_width = column_slots + 1
-  terrain = env.scene.terrain
-  generator = None if terrain is None else terrain.cfg.terrain_generator
-  if generator is None or terrain.terrain_origins is None:
-    return torch.zeros(env.num_envs, out_width, device=env.device)
-  count = len(generator.sub_terrains)
-  if count > column_slots:
-    raise ValueError(
-      f"Terrain has {count} columns but terrain_level only reserves "
-      f"{column_slots} one-hot slots."
-    )
-  columns = torch.zeros(env.num_envs, column_slots, device=env.device)
-  columns.scatter_(1, terrain.terrain_types.unsqueeze(-1).long(), 1.0)
-  span = max(terrain.max_terrain_level - 1, 1)
-  row = (terrain.terrain_levels.float() / span).unsqueeze(-1)
-  return torch.cat((columns, row), dim=-1)
-
-
-def tumble_latch_timers(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Remaining on-dwell and off-dwell, each scaled by the full dwell.
-
-  Shape is ``(num_envs, 2)``. Both are 0 when the latch is idle.
-  """
-  on_hold = getattr(env, "_tumble_hold", None)
-  off_hold = getattr(env, "_tumble_off_hold", None)
-  dwell = getattr(env, "_min_tumble_steps", None)
-  if not isinstance(on_hold, torch.Tensor) or not isinstance(off_hold, torch.Tensor):
-    return torch.zeros(env.num_envs, 2, device=env.device)
-  scale = float(dwell) if isinstance(dwell, int) and dwell > 0 else 1.0
-  return torch.stack((on_hold.float() / scale, off_hold.float() / scale), dim=-1)
-
-
-def tumble_applied(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Tumble mode applied to the PD this step, including the minimum on-time.
-
-  Shape is ``(num_envs, 1)``. A history on this term is the recent tumble
-  decisions. Reset environments report 0.
-  """
-  applied = getattr(env, "_tumble_applied", None)
-  if not isinstance(applied, torch.Tensor):
-    return torch.zeros(env.num_envs, 1, device=env.device)
-  return applied.to(dtype=torch.float32).reshape(env.num_envs, 1)
 
 
 # Sliding coefficient on the wheel collision geoms. Matches
@@ -378,19 +222,6 @@ def wheel_contact_force(
   """
   _flags, forces = _wheel_ground(env, asset_cfg)
   return forces
-
-
-def wheel_ground_contact(
-  env: ManagerBasedRlEnv,
-  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-) -> torch.Tensor:
-  """Eight contact flags followed by eight weight-normalized normal forces.
-
-  Shape is ``(num_envs, 16)``. See ``wheel_contact_flags`` for the sensor
-  names ``wheel_ground_0`` through ``wheel_ground_7`` and the geom order.
-  """
-  flags, forces = _wheel_ground(env, asset_cfg)
-  return torch.cat((flags, forces), dim=-1)
 
 
 def physics_parameters(

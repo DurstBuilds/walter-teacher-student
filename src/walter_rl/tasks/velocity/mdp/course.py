@@ -7,10 +7,11 @@ feature spans it, so the robot drives over them.
 
 The wave section is 4 m. Two wavelengths of 1.5 m fill the middle 3 m at
 10 cm amplitude, with 0.5 m of flat at each end so the sine meets the gaps
-at z = 0. The bump is one 15 cm box, 40 cm along x. The stairs are four
-12 cm risers up, a 1 m landing, and four risers back down. The last down
-riser lands on the finish, so that step is not a raised box. From the
-spawn point to the end of the finish is about 16.5 m.
+at z = 0. The bump is one box two wheel radii tall, 40 cm along x. The
+stairs are four risers of that same height up, a 1 m landing, and four
+risers back down. The last down riser lands on the finish, so that step is
+not a raised box. From the spawn point to the end of the finish is about
+16.5 m.
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ from mjlab.terrains.terrain_generator import (
 )
 from mjlab.utils.color import brand_ramp
 
+from walter_rl.tasks.velocity.mdp.speed_bump import WHEEL_RADIUS_M
+
 _LANE_WIDTH_M = 6.0
 _RUN_UP_M = 3.0
 _WAVE_SECTION_M = 4.0
@@ -39,9 +42,11 @@ _WAVE_WAVELENGTH_M = 1.5
 _WAVE_SHOULDER_M = 0.5
 _GAP_M = 1.0
 _BUMP_SECTION_M = 3.0
-_BUMP_HEIGHT_M = 0.15
+# Eval obstacles are two wheel radii so a planted wheel cannot roll over them.
+_OBSTACLE_HEIGHT_M = 2.0 * WHEEL_RADIUS_M
+_BUMP_HEIGHT_M = _OBSTACLE_HEIGHT_M
 _BUMP_TREAD_M = 0.40
-_STAIR_RISE_M = 0.12
+_STAIR_RISE_M = _OBSTACLE_HEIGHT_M
 _STAIR_TREAD_M = 0.35
 _STAIR_RISERS = 4
 _LANDING_M = 1.0

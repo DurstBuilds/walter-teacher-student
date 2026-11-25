@@ -14,11 +14,11 @@ from rsl_rl.runners import OnPolicyRunner
 
 from mjlab.envs import ManagerBasedRlEnv
 
+from walter_rl.panel.overlay import install_checkpoint_policy
 from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.rl.vecenv import RslRlVecEnvWrapper
 from walter_rl.tasks.velocity.mdp.curriculums import envs_past_bump
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
-  apply_checkpoint_height_scan,
   walter_fs_privileged_teacher_env_cfg,
 )
 
@@ -46,16 +46,16 @@ def main() -> None:
 def _load(checkpoint: Path, num_envs: int, device: str):
   """Build the play grid, pin a few tiles, and load the actor."""
   cfg = walter_fs_privileged_teacher_env_cfg(play=True)
-  apply_checkpoint_height_scan(cfg, checkpoint)
   cfg.episode_length_s = 20.0
   cfg.events.pop("randomize_terrain", None)
   cfg.scene.num_envs = num_envs
-  env = ManagerBasedRlEnv(cfg, device=device)
-  _pin_tiles(env)
   agent_cfg = privileged_teacher_ppo_runner_cfg(
     max_iterations=1,
     experiment_name="walter_fs_play",
   )
+  install_checkpoint_policy(cfg, agent_cfg, checkpoint)
+  env = ManagerBasedRlEnv(cfg, device=device)
+  _pin_tiles(env)
   wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg["clip_actions"])
   runner = OnPolicyRunner(wrapped, agent_cfg, log_dir=None, device=device)
   runner.load(str(checkpoint))

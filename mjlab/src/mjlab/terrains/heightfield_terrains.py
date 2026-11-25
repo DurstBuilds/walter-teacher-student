@@ -663,7 +663,11 @@ class HfWaveTerrainCfg(SubTerrainCfg):
       material=material_name,
     )
 
-    spawn_height = 0.0
+    # The geom is centered on z=0, so the tile center is not the surface.
+    # Reset shifts the root by half a meter and a full yaw, and that
+    # neighborhood already reaches the crest. Spawn there so a wheel does
+    # not start inside the field.
+    spawn_height = float(np.max(physical_heights))
     origin = np.array([self.size[0] / 2, self.size[1] / 2, spawn_height])
 
     flat_patches = _compute_flat_patches(

@@ -1,0 +1,321 @@
+"""Knee sin-pose and a shared tumble speed.
+
+Each knee command is clamped to ``[0, 1]`` and treated as the sine of the
+absolute shin angle. That angle is the hip joint plus the knee joint. Both
+hinges rotate about torso +Y, so the angles add. The front-left and
+back-right knee axes point along -Y, so a positive joint angle is the
+opposite rotation on those two. Sine 0 leaves the wheel-pair axis
+horizontal. Sine 1 lifts the forward wheel of every shin.
+
+``knee_tumble`` is one extra action. Above its threshold every knee gets the
+same joint speed, ``(raw - threshold) * scale`` rad/s, and the sin pose is
+not applied. When the action falls back through the threshold, each knee
+keeps turning forward at ``KNEE_TUMBLE_COAST_SPEED`` until its shin angle
+``hip + knee`` crosses that knee's commanded angle or that angle plus 180°.
+The commanded angle is ``-asin`` of that knee's sin pose, in the same
+world sense on every shin. The sin pose takes over only after that crossing.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+
+from mjlab.actuator.actuator import TransmissionType
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.envs.mdp.actions.actions import BaseAction, BaseActionCfg, JointVelocityActionCfg
+
+from walter_rl.assets.walter_fs.walter_constants import (
+  KNEE_TUMBLE_COAST_SPEED,
+  KNEE_TUMBLE_HYSTERESIS,
+  KNEE_TUMBLE_THRESHOLD,
+)
+
+_KNEE_COUNT = 4
+# These two joints are authored with axis -Y. Positive joint motion is then
+# the same world rotation as a negative angle on the other knees.
+_REVERSED_KNEE_CORNERS = frozenset({"fl", "br"})
+# A shin already this close to a stop angle has crossed. Coasting it would
+# add a half turn.
+_COAST_ZERO_EPS = 1.0e-3
+
+
+def _near_stop(shin: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+  """True within ``_COAST_ZERO_EPS`` of ``target`` or ``target + π``."""
+  shifted = _wrap_to_pi(shin - target).abs()
+  return (shifted < _COAST_ZERO_EPS) | ((math.pi - shifted) < _COAST_ZERO_EPS)
+
+
+def _crossed_command(
+  prev: torch.Tensor,
+  shin: torch.Tensor,
+  target: torch.Tensor,
+  have_prev: torch.Tensor,
+  coasting: torch.Tensor,
+) -> torch.Tensor:
+  """True when a coasting shin steps forward across ``target`` or ``target + π``.
+
+  Subtracting ``target`` makes those two angles 0° and 180°. A forward step
+  through 0° is a small positive wrapped delta. A forward step through 180°
+  wraps from just below +π to just above -π. The reverse jump does not end
+  the coast.
+  """
+  step = _wrap_to_pi(shin - target) - _wrap_to_pi(prev - target)
+  shifted_prev = _wrap_to_pi(prev - target)
+  shifted = _wrap_to_pi(shin - target)
+  through_zero = (
+    (shifted_prev < 0.0) & (shifted >= 0.0) & (step > 0.0) & (step < math.pi)
+  )
+  through_pi = (shifted_prev > 0.0) & (shifted < 0.0) & (step < -math.pi)
+  return have_prev & coasting & (through_zero | through_pi)
+
+
+def _wrap_to_pi(angles: torch.Tensor) -> torch.Tensor:
+  """Match ``wrap_to_pi`` without leaving the physics substep."""
+  wrapped = (angles + torch.pi) % (2 * torch.pi)
+  return torch.where((wrapped == 0) & (angles > 0), torch.pi, wrapped - torch.pi)
+
+
+def _corner(name: str) -> str:
+  """``fr`` from ``fr_knee`` or ``fr_hip``."""
+  return name.split("_", 1)[0]
+
+
+def knee_axis_signs(names: list[str] | tuple[str, ...], device: torch.device) -> torch.Tensor:
+  """Joint-axis Y sign. Front-left and back-right are ``-1``."""
+  signs = [
+    -1.0 if _corner(name) in _REVERSED_KNEE_CORNERS else 1.0
+    for name in names
+  ]
+  return torch.tensor(signs, device=device)
+
+
+def nearest_knee_target(
+  sin_cmd: torch.Tensor,
+  hip: torch.Tensor,
+  current: torch.Tensor,
+  axis_sign: torch.Tensor | float = 1.0,
+) -> torch.Tensor:
+  """Knee position nearest ``current`` whose world shin angle matches the command.
+
+  World shin angle is ``hip + axis_sign * knee``. ``axis_sign`` is the joint
+  axis Y component, ``-1`` where the axis is -Y. Positive rotation about +Y
+  drops the forward wheel, so every command uses ``-asin`` and lies in
+  ``[-π/2, 0]``. The pose half a turn away has the same sine. The nearer of
+  the two is used, plus whole turns, so a tumble is not unwound.
+  """
+  asin = torch.asin(sin_cmd)
+  primary = axis_sign * (-asin - hip)
+  flipped = axis_sign * (math.pi + asin - hip)
+  to_primary = _wrap_to_pi(primary - current)
+  to_flipped = _wrap_to_pi(flipped - current)
+  use_flipped = to_flipped.abs() < to_primary.abs()
+  return current + torch.where(use_flipped, to_flipped, to_primary)
+
+
+@dataclass(kw_only=True)
+class AbsoluteKneeSinActionCfg(BaseActionCfg):
+  """Four knee commands. Each raw value is clipped to ``[0, 1]`` and used as sine."""
+
+  hip_actuator_names: tuple[str, ...] = (r".*_hip",)
+
+  def __post_init__(self) -> None:
+    self.transmission_type = TransmissionType.JOINT
+
+  def build(self, env: ManagerBasedRlEnv) -> AbsoluteKneeSinAction:
+    return AbsoluteKneeSinAction(self, env)
+
+
+class AbsoluteKneeSinAction(BaseAction):
+  """Map each knee command onto the nearest hip-relative shin pose."""
+
+  cfg: AbsoluteKneeSinActionCfg
+
+  def __init__(self, cfg: AbsoluteKneeSinActionCfg, env: ManagerBasedRlEnv):
+    super().__init__(cfg=cfg, env=env)
+    self._hip_ids = _paired_hip_ids(self, cfg.hip_actuator_names)
+    self._axis_signs = knee_axis_signs(list(self._target_names), self.device)
+
+  def process_actions(self, actions: torch.Tensor) -> None:
+    """Scale, then clamp. Values outside ``[0, 1]`` share an endpoint pose."""
+    super().process_actions(actions)
+    self._processed_actions = self._processed_actions.clamp(0.0, 1.0)
+
+  def apply_actions(self) -> None:
+    """Hold the sin pose. Knee speed cancels the hip so the shin does not lag."""
+    hip = self._entity.data.joint_pos[:, self._hip_ids]
+    hip_vel = self._entity.data.joint_vel[:, self._hip_ids]
+    current = self._entity.data.joint_pos[:, self._target_ids]
+    target = nearest_knee_target(
+      self._processed_actions, hip, current, self._axis_signs
+    )
+    self._entity.set_joint_position_target(target, joint_ids=self._target_ids)
+    # World shin angle is hip + axis_sign * knee, so the knee rate that holds
+    # it is -axis_sign * hip_vel. A zero speed target makes damping fight that.
+    self._entity.set_joint_velocity_target(
+      -self._axis_signs * hip_vel, joint_ids=self._target_ids
+    )
+
+
+def _paired_hip_ids(action: BaseAction, patterns: tuple[str, ...]) -> torch.Tensor:
+  """Hip joint ids in the same corner order as the knee targets."""
+  hip_ids, hip_names = action._entity.find_joints_by_actuator_names(patterns)
+  by_corner = {_corner(name): index for name, index in zip(hip_names, hip_ids, strict=True)}
+  ordered = []
+  for name in action._target_names:
+    corner = _corner(name)
+    if corner not in by_corner:
+      raise ValueError(f"Knee {name} has no matching hip.")
+    ordered.append(by_corner[corner])
+  if len(ordered) != _KNEE_COUNT:
+    raise ValueError(f"Expected {_KNEE_COUNT} knees, found {action._target_names}.")
+  return torch.tensor(ordered, device=action.device, dtype=torch.long)
+
+
+@dataclass(kw_only=True)
+class KneeTumbleActionCfg(JointVelocityActionCfg):
+  """One raw action. Above ``threshold``, every knee spins at the excess times ``scale``.
+
+  Falling back through the threshold coasts each knee forward until its
+  shin crosses that knee's commanded angle or that angle plus 180°.
+  ``hysteresis`` remains for older callers and does not change that coast.
+  """
+
+  threshold: float = KNEE_TUMBLE_THRESHOLD
+  hysteresis: float = KNEE_TUMBLE_HYSTERESIS
+  coast_speed: float = KNEE_TUMBLE_COAST_SPEED
+  hip_actuator_names: tuple[str, ...] = (r".*_hip",)
+
+  def __post_init__(self) -> None:
+    super().__post_init__()
+    if not 0.0 <= self.hysteresis < self.threshold:
+      raise ValueError(
+        f"Tumble hysteresis must be in [0, {self.threshold}), got {self.hysteresis}."
+      )
+
+  def build(self, env: ManagerBasedRlEnv) -> KneeTumbleAction:
+    return KneeTumbleAction(self, env)
+
+
+class KneeTumbleAction(BaseAction):
+  """Broadcast one speed onto all four knees once the raw action trips."""
+
+  cfg: KneeTumbleActionCfg
+
+  def __init__(self, cfg: KneeTumbleActionCfg, env: ManagerBasedRlEnv):
+    super().__init__(cfg=cfg, env=env)
+    if self._action_dim != _KNEE_COUNT:
+      raise ValueError(f"Expected {_KNEE_COUNT} knees, found {self._target_names}.")
+    self._knee_ids = self._target_ids
+    self._action_dim = 1
+    self._raw_actions = torch.zeros(self.num_envs, 1, device=self.device)
+    self._processed_actions = torch.zeros_like(self._raw_actions)
+    self._scale = float(cfg.scale) if isinstance(cfg.scale, (float, int)) else 1.0
+    if cfg.use_default_offset:
+      raise ValueError("Knee tumble does not use a default offset.")
+    self._offset = float(cfg.offset) if isinstance(cfg.offset, (float, int)) else 0.0
+    self._hip_ids = _paired_hip_ids(self, cfg.hip_actuator_names)
+    self._axis_signs = knee_axis_signs(list(self._target_names), self.device)
+    self._coast_speed = float(cfg.coast_speed)
+    self._fast = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+    self._coasting = torch.zeros(
+      self.num_envs, _KNEE_COUNT, dtype=torch.bool, device=self.device
+    )
+    self._have_prev = torch.zeros_like(self._coasting)
+    self._prev_shin = torch.zeros(
+      self.num_envs, _KNEE_COUNT, device=self.device
+    )
+    self._engaged = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+    self._speed_cmd = torch.zeros(self.num_envs, device=self.device)
+    self._pose: AbsoluteKneeSinAction | None = None
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    """Clear the tumble latch so a reset cannot keep the knees spinning."""
+    super().reset(env_ids)
+    if env_ids is None:
+      env_ids = slice(None)
+    self._fast[env_ids] = False
+    self._coasting[env_ids] = False
+    self._have_prev[env_ids] = False
+    self._engaged[env_ids] = False
+    self._speed_cmd[env_ids] = 0.0
+
+  def apply_actions(self) -> None:
+    """Spin while the action is above the threshold, then coast to the pose.
+
+    The masks cover every environment. Writing them all avoids a host sync
+    on ``any()`` inside the physics substep.
+    """
+    fast = self._raw_actions[:, 0] > self.cfg.threshold
+    self._update_coast(fast)
+    active = fast.unsqueeze(-1) | self._coasting
+    current = self._entity.data.joint_pos[:, self._knee_ids]
+    spin = self._spin_speed(fast)
+    pose = self._entity.data.joint_pos_target[:, self._knee_ids]
+    held = self._entity.data.joint_vel_target[:, self._knee_ids]
+    self._entity.set_joint_position_target(
+      torch.where(active, current, pose), joint_ids=self._knee_ids
+    )
+    self._entity.set_joint_velocity_target(
+      torch.where(active, spin, held), joint_ids=self._knee_ids
+    )
+    self._fast = fast
+    self._engaged = fast | self._coasting.any(dim=-1)
+    self._speed_cmd = self._shared_speed(fast)
+
+  def _update_coast(self, fast: torch.Tensor) -> None:
+    """Start a forward coast when the fast spin drops through the threshold."""
+    enter = self._fast & ~fast
+    shin = self._shin_angle()
+    target = self._command_angle()
+    self._coasting = self._coasting | enter.unsqueeze(-1)
+    already = enter.unsqueeze(-1) & _near_stop(shin, target)
+    self._coasting = self._coasting & ~already
+    self._have_prev = self._have_prev & ~enter.unsqueeze(-1)
+    crossed = _crossed_command(
+      self._prev_shin, shin, target, self._have_prev, self._coasting
+    )
+    self._coasting = self._coasting & ~crossed
+    self._coasting = self._coasting & ~fast.unsqueeze(-1)
+    self._prev_shin = shin
+    self._have_prev = self._coasting.clone()
+
+  def _command_angle(self) -> torch.Tensor:
+    """World shin angle each sin command asks for, in ``[-π/2, 0]``."""
+    return -torch.asin(self._pose_term()._processed_actions)
+
+  def _pose_term(self) -> AbsoluteKneeSinAction:
+    """The sin pose that supplies each knee's commanded angle."""
+    if self._pose is not None:
+      return self._pose
+    manager = self._env.action_manager
+    for name in manager.active_terms:
+      term = manager.get_term(name)
+      if isinstance(term, AbsoluteKneeSinAction):
+        self._pose = term
+        return term
+    raise RuntimeError("Knee tumble coast needs the knee sin pose.")
+
+  def _shin_angle(self) -> torch.Tensor:
+    """Wrapped world shin angle, ``hip + axis_sign * knee``, in radians."""
+    hip = self._entity.data.joint_pos[:, self._hip_ids]
+    knee = self._entity.data.joint_pos[:, self._knee_ids]
+    return _wrap_to_pi(hip + self._axis_signs * knee)
+
+  def _spin_speed(self, fast: torch.Tensor) -> torch.Tensor:
+    """Fast excess speed, or the coast speed on knees still finishing a turn."""
+    excess = (self._raw_actions[:, 0] - self.cfg.threshold).clamp(min=0.0)
+    fast_speed = (excess * self._scale).unsqueeze(-1).expand(-1, _KNEE_COUNT)
+    coast = torch.full_like(fast_speed, self._coast_speed)
+    world = torch.where(fast.unsqueeze(-1), fast_speed, coast)
+    return self._axis_signs * world
+
+  def _shared_speed(self, fast: torch.Tensor) -> torch.Tensor:
+    """One rad/s readout: the fast spin, else the coast speed while any knee finishes."""
+    excess = (self._raw_actions[:, 0] - self.cfg.threshold).clamp(min=0.0)
+    coasting = self._coasting.any(dim=-1)
+    coast = torch.full_like(excess, self._coast_speed)
+    stopped = torch.zeros_like(excess)
+    return torch.where(fast, excess * self._scale, torch.where(coasting, coast, stopped))

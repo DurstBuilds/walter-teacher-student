@@ -59,7 +59,7 @@
           <geom name="fl_thigh_col" class="collision" size="0.03 0.0904875" pos="0 0.03 -0.08" type="capsule"/>
           <geom name="fl_thigh_vis" class="visual" quat="0 0 0.707107 0.707107" type="mesh" mass="5.25" mesh="thigh_vis_mesh"/>
           <body name="fl_shin" pos="0 0.057673 -0.180975">
-            <joint name="fl_knee" pos="0 0 0" axis="0 1 0" armature="0.621887" damping="0" frictionloss="14"/>
+            <joint name="fl_knee" pos="0 0 0" axis="0 -1 0" armature="0.621887" damping="0" frictionloss="14"/>
             <geom name="fl_shin_col" class="collision" size="0.03 0.108" pos="0 0.03 0" quat="0.707107 0 0.707107 0" type="capsule"/>
             <geom name="fl_shin_vis" class="visual" type="mesh" mass="5.76" mesh="shin_vis_mesh"/>
             <body name="fl_wheel1" pos="0.1137 0.0471 0">
@@ -80,7 +80,7 @@
         <geom name="br_thigh_col" class="collision" size="0.03 0.0904875" pos="0 -0.03 -0.08" type="capsule"/>
         <geom name="br_thigh_vis" class="visual" quat="0 0 0.707107 -0.707107" type="mesh" mass="5.25" mesh="thigh_right_vis_mesh"/>
         <body name="br_shin" pos="0 -0.057673 -0.180975">
-          <joint name="br_knee" pos="0 0 0" axis="0 1 0" armature="0.621887" damping="0" frictionloss="14"/>
+          <joint name="br_knee" pos="0 0 0" axis="0 -1 0" armature="0.621887" damping="0" frictionloss="14"/>
           <geom name="br_shin_col" class="collision" size="0.03 0.108" pos="0 -0.03 0" quat="0.707107 0 0.707107 0" type="capsule"/>
           <geom name="br_shin_vis" class="visual" type="mesh" mass="5.76" mesh="shin_right_vis_mesh"/>
           <body name="br_wheel1" pos="0.1137 -0.0471 0">

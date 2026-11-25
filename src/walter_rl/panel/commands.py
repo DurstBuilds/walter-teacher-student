@@ -1,4 +1,4 @@
-"""Build the play and train commands the panel is allowed to run."""
+"""Build the play, train, and debug commands the panel is allowed to run."""
 
 from __future__ import annotations
 
@@ -6,15 +6,16 @@ import math
 import sys
 from pathlib import Path
 
-from walter_rl.assets.payloads import available_payloads
-from walter_rl.panel.paths import is_checkpoint_path
-from walter_rl.rl.checkpoint_kind import (
-  is_privileged_teacher_checkpoint,
-  is_teacher_checkpoint,
+from walter_rl.panel.overlay import (
+  OverlayError,
+  active_config_path,
+  clean_run_name,
+  dated_run_folder,
 )
+from walter_rl.panel.paths import is_checkpoint_path
+from walter_rl.rl.checkpoint_kind import is_privileged_teacher_checkpoint
 
 _TASKS = ("flat", "rough", "rough-test", "stairs", "teacher", "course")
-_POLICIES = ("pd", "smooth-tumble", "checkpoint")
 _VIEWERS = ("viser", "native")
 _DEVICES = ("auto", "cuda:0", "cpu")
 _MODES = ("new", "resume")
@@ -29,14 +30,25 @@ class PanelError(Exception):
 
 
 def play_command(root: Path, body: dict) -> list[str]:
-  """Return the argv for one playback session."""
-  policy = _choice(body, "policy", _POLICIES, "Choose a policy.")
+  """Return the argv for one privileged-teacher playback session."""
   task = _choice(body, "task", _TASKS, "Choose a scene.")
   viewer = _choice(body, "viewer", _VIEWERS, "Choose a viewer.")
   robots = _count(body, "num_envs", _MAX_ENVS, "Number of robots")
-  if policy == "smooth-tumble":
-    return _tumble_command(root, body, task, viewer, robots)
-  return _play_script_command(root, body, policy, task, viewer, robots)
+  checkpoint = checkpoint_file(root, body.get("checkpoint"))
+  if not is_privileged_teacher_checkpoint(checkpoint):
+    raise PanelError("Choose a privileged teacher checkpoint.")
+  return [
+    sys.executable,
+    str(root / "scripts" / "play.py"),
+    "--checkpoint",
+    str(checkpoint),
+    "--task",
+    task,
+    "--num-envs",
+    str(robots),
+    "--viewer",
+    viewer,
+  ]
 
 
 def train_command(root: Path, body: dict) -> list[str]:
@@ -48,20 +60,42 @@ def train_command(root: Path, body: dict) -> list[str]:
   role = _choice(body, "role", _ROLES, "Choose teacher or student training.")
   if role == "student":
     raise PanelError("Student training is not implemented yet.")
-  if body.get("teacher_only_reward"):
-    raise PanelError("The privileged teacher does not use a teacher-only reward.")
   mode = _choice(body, "mode", _MODES, "Choose a new run or a checkpoint.")
   robots = _count(body, "num_envs", _MAX_ENVS, "Number of robots")
   updates = _count(body, "max_iterations", _MAX_ITERS, "Updates")
   device = _choice(body, "device", _DEVICES, "Choose a processor.")
   command = _train_base(root, robots, updates)
-  command.append("--teacher")
-  _append_command_ranges(command, body)
+  config = active_config_path(root)
+  if config.is_file():
+    command.extend(["--config", str(config.resolve())])
+  else:
+    _append_command_ranges(command, body)
   if device != "auto":
     command.extend(["--device", device])
+  run_name = _run_name(root, body.get("run_name", ""))
+  if run_name is not None:
+    command.extend(["--run-name", run_name])
   if mode == "resume":
     command.extend(["--resume", str(_teacher_checkpoint(root, body.get("checkpoint")))])
   return command
+
+
+def debug_command(root: Path, _body: dict) -> list[str]:
+  """Return the argv for the flat-ground manual action viewer."""
+  return [sys.executable, str(root / "scripts" / "debug_actions.py")]
+
+
+def eval_command(root: Path, body: dict) -> list[str]:
+  """Return the argv for a headless privileged-teacher evaluation."""
+  checkpoint = checkpoint_file(root, body.get("checkpoint"))
+  if not is_privileged_teacher_checkpoint(checkpoint):
+    raise PanelError("Choose a privileged teacher checkpoint.")
+  return [
+    sys.executable,
+    str(root / "scripts" / "eval_teacher.py"),
+    "--checkpoint",
+    str(checkpoint),
+  ]
 
 
 def summary_text(body: dict) -> str:
@@ -89,64 +123,23 @@ def checkpoint_file(root: Path, raw: object) -> Path:
   return path
 
 
-def _play_script_command(
-  root: Path,
-  body: dict,
-  policy: str,
-  task: str,
-  viewer: str,
-  robots: int,
-) -> list[str]:
-  """argv for the PD policy or a trained checkpoint."""
-  command = [
-    sys.executable,
-    str(root / "scripts" / "play.py"),
-    "--policy",
-    "checkpoint" if policy == "checkpoint" else "pd",
-    "--task",
-    task,
-    "--num-envs",
-    str(robots),
-    "--viewer",
-    viewer,
-  ]
-  if policy == "checkpoint":
-    checkpoint = checkpoint_file(root, body.get("checkpoint"))
-    command.extend(["--checkpoint", str(checkpoint)])
-    if is_teacher_checkpoint(checkpoint):
-      command.append("--teacher")
-    return command
-  _append_payload(command, body)
-  return command
-
-
-def _tumble_command(
-  root: Path,
-  body: dict,
-  task: str,
-  viewer: str,
-  robots: int,
-) -> list[str]:
-  """argv for the smooth-tumble controller."""
-  command = [
-    sys.executable,
-    str(root / "scripts" / "play_smooth_tumble.py"),
-    "--task",
-    task,
-    "--num-envs",
-    str(robots),
-    "--viewer",
-    viewer,
-  ]
-  _append_payload(command, body)
-  return command
+def _run_name(root: Path, raw: object) -> str | None:
+  """Validate the suffix. The folder is ``YYYY-MM-DD_`` plus that suffix."""
+  try:
+    suffix = clean_run_name(raw)
+    folder = dated_run_folder(raw)
+  except OverlayError as exc:
+    raise PanelError(str(exc)) from exc
+  if suffix is None:
+    return None
+  dest = root / "logs" / "rsl_rl" / "walter_fs_privileged_teacher" / folder
+  if dest.exists():
+    raise PanelError(f"A run named {folder} already exists.")
+  return suffix
 
 
 def _train_base(root: Path, robots: int, updates: int) -> list[str]:
-  """argv shared by a new teacher run and a continued one.
-
-  ``--teacher`` ignores ``--task`` and always builds the teacher grid.
-  """
+  """argv shared by a new teacher run and a continued one."""
   return [
     sys.executable,
     str(root / "scripts" / "train.py"),
@@ -187,16 +180,6 @@ def _append_command_ranges(command: list[str], body: dict) -> None:
       _number(yaw_max),
     ]
   )
-
-
-def _append_payload(command: list[str], body: dict) -> None:
-  """Add a welded mass when one is selected."""
-  payload = body.get("payload") or None
-  if payload is None:
-    return
-  if not isinstance(payload, str) or payload not in available_payloads():
-    raise PanelError("Choose a payload from the list.")
-  command.extend(["--payload", payload])
 
 
 def _choice(body: dict, key: str, allowed: tuple[str, ...], message: str) -> str:

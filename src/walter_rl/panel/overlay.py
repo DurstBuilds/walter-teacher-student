@@ -1,0 +1,1453 @@
+"""Editable teacher settings and the JSON overlay that applies them.
+
+The code defaults stay in the environment and PPO builders. A panel file
+copies those numbers and, when training is launched with ``--config``,
+writes them onto a freshly built config. Omit the file and nothing here runs.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+
+from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.sensor import GridPatternCfg
+from mjlab.terrains.config import box_random_grid
+from mjlab.utils.noise import UniformNoiseCfg as Unoise
+
+from walter_rl.assets.walter_fs.waist import HIP_SERVO_DAMPING, HIP_SERVO_STIFFNESS
+from walter_rl.assets.walter_fs.walter_constants import (
+  HIP_ACTION_SCALE,
+  KNEE_POSE_STIFFNESS,
+  KNEE_VELOCITY_ACTION_SCALE,
+  KNEE_VELOCITY_GAIN,
+  RIDE_HEIGHT_MAX,
+  WHEEL_ACTION_SCALE,
+)
+from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
+from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
+  _ACTUATED_JOINTS,
+  _COMMAND_DELAY_LAGS,
+  _CUBE_FIELD_HEIGHT_SCALE,
+  _FRONT_FACE_X,
+  _ANG_VEL_STD,
+  _LIN_VEL_STD,
+  _ROUGH_TRAIN_STAIR_HEIGHT,
+  _TEACHER_CONTROL_HZ,
+  _TEACHER_EFFORT_SCALE,
+  _TEACHER_FRICTION,
+  _TEACHER_HISTORY_S,
+  _TEACHER_MASS_SCALE,
+  _TEACHER_ROWS,
+  _TEACHER_SCAN_LENGTH,
+  _TEACHER_SCAN_LOOKAHEAD_M,
+  _TEACHER_SCAN_RESOLUTION,
+  _TEACHER_SCAN_WIDTH,
+  _TEACHER_TILE_SIZE,
+  _TRAIN_ANG_VEL_Z,
+  _TRAIN_LIN_VEL_X,
+  _TRAIN_STANDING_PROB,
+  _WAIST_FROM_ROOT_X,
+  TEACHER_ACTION_RATE_WEIGHT,
+  TEACHER_BODY_ROLL_WEIGHT,
+  TEACHER_BUMP_HEIGHT_R,
+  TEACHER_FORWARD_TRACK_WEIGHT,
+  TEACHER_LIMB_TORQUE_WEIGHT,
+  TEACHER_RIDE_HEIGHT_WEIGHT,
+  TEACHER_ROLL_PITCH_WEIGHT,
+  TEACHER_SLIP_WEIGHT,
+  TEACHER_TORSO_CONTACT_FORCE_REF_N,
+  TEACHER_TORSO_CONTACT_WEIGHT,
+  TEACHER_TUMBLE_CLIMB_WEIGHT,
+  TEACHER_UPRIGHT_WEIGHT,
+  TEACHER_WHEEL_COLLISION_WEIGHT,
+  TEACHER_WHEEL_CONTACT_WEIGHT,
+  TEACHER_YAW_TRACK_WEIGHT,
+)
+from walter_rl.tasks.velocity.mdp import finite_joint_pos_rel
+from walter_rl.tasks.velocity.mdp.rewards import (
+  TUMBLE_CLIMB_COMMAND_MIN,
+  TUMBLE_CLIMB_STALL_SPEED,
+)
+from walter_rl.tasks.velocity.mdp.teacher_schedule import (
+  DEFAULT_KNOTS,
+  DEFAULT_SPEED_BUMP_UNLOCK,
+  PHASE_A_END,
+  cot_weight,
+)
+
+_PPO = privileged_teacher_ppo_runner_cfg(max_iterations=1)
+_RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PANEL_DIR = Path("logs/panel")
+_ACTIVE_NAME = "active.json"
+_LAUNCH_NAME = "launch.json"
+_APPEARANCE_NAME = "appearance.json"
+_APPEARANCE_THEMES = ("green", "light", "dark")
+_APPEARANCE_BRIGHTNESS = 100.0
+_LAUNCH_DEVICES = ("auto", "cuda:0", "cpu")
+_LAUNCH_ENVS = 1024
+_LAUNCH_UPDATES = 1000
+_PRESET_DIR = "presets"
+_LAYOUT_NAME = "layout.json"
+_OVERLAY_NAME = "overlay.json"
+_EXPERIMENT = Path("logs/rsl_rl/walter_fs_privileged_teacher")
+_MISSING = object()
+_RIDE_STD = 0.05
+# Reward weights step by a thousandth. Motor torque stays finer: it lives near 1e-4.
+_WEIGHT_STEP = 0.001
+_WAVE_AMPLITUDE = (0.0, 0.12)
+_EPISODE_LENGTH_S = 20.0
+_PUSH = {
+  "x": (-0.5, 0.5),
+  "y": (-0.5, 0.5),
+  "z": (-0.4, 0.4),
+  "roll": (-0.52, 0.52),
+  "pitch": (-0.52, 0.52),
+  "yaw": (-0.78, 0.78),
+}
+_COM = {
+  "com_x": (-0.025, 0.025),
+  "com_y": (-0.025, 0.025),
+  "com_z": (-0.03, 0.03),
+}
+_COLUMNS = (
+  ("flat", "Flat"),
+  ("wave", "Waves"),
+  ("speed_bump_round", "Round bumps"),
+  ("speed_bump_square", "Square bumps"),
+  ("pyramid_stairs", "Stairs up"),
+  ("pyramid_stairs_inv", "Stairs down"),
+  ("random_rough", "Rough"),
+  ("random_grid", "Cubes"),
+)
+_TABS = (
+  ("rewards", "REWARDS"),
+  ("curriculum", "CURRICULUM"),
+  ("observations", "OBSERVATIONS"),
+  ("randomization", "RANDOMIZATION"),
+  ("terrain", "TERRAIN"),
+  ("simulation", "SIMULATION"),
+  ("hyperparams", "HYPERPARAMS"),
+)
+_TAB_IDS = tuple(tab_id for tab_id, _label in _TABS)
+
+
+class OverlayError(Exception):
+  """A training config or run name that should be rejected."""
+
+
+@dataclass(frozen=True)
+class _Term:
+  """One observation the panel can turn on, with optional noise and history."""
+
+  id: str
+  label: str
+  group: str
+  enabled: bool = True
+  noise: float | None = None
+  history_s: float | None = None
+
+
+_TERMS = (
+  _Term("command", "Twist command", "proprio"),
+  _Term("projected_gravity", "Projected gravity", "proprio"),
+  _Term("base_ang_vel", "IMU gyro", "proprio", history_s=_TEACHER_HISTORY_S),
+  _Term("hip_pos", "Hip position", "proprio"),
+  _Term("knee_sincos", "Knee sin cos", "proprio"),
+  _Term("joint_vel", "Joint velocity", "proprio", history_s=_TEACHER_HISTORY_S),
+  _Term("motor_torques", "Motor torque", "proprio", history_s=_TEACHER_HISTORY_S),
+  _Term("actions", "Last action", "proprio", history_s=_TEACHER_HISTORY_S),
+  _Term("joint_pos", "Joint position", "proprio", enabled=False, history_s=0.0),
+  _Term("base_lin_vel", "Body linear velocity", "privileged"),
+  _Term("height_scan", "Height scan", "privileged"),
+  _Term("wheel_contact_flags", "Wheel contact flags", "privileged"),
+  _Term("wheel_contact_force", "Wheel contact force", "privileged"),
+  _Term("physics_parameters", "Physics parameters", "privileged"),
+)
+
+
+@dataclass(frozen=True)
+class Field:
+  """One editable value, or a note that only the page displays."""
+
+  path: tuple[str, ...]
+  tab: str
+  group: str
+  label: str
+  kind: str
+  default: object = None
+  low: float | None = None
+  high: float | None = None
+  step: float | None = None
+  hint: str = ""
+  term: str = ""
+  role: str = ""
+  count_min: int = 0
+  count_max: int = 0
+  whole: bool = False
+
+
+def default_overlay() -> dict:
+  """Return the teacher settings the code uses when no file is passed."""
+  values: dict = {}
+  for field in FIELDS:
+    if field.path:
+      _put(values, field.path, _copy(field.default))
+  return values
+
+
+def parse_overlay(payload: dict) -> dict:
+  """Copy the defaults, then keep only known fields from ``payload``."""
+  if not isinstance(payload, dict):
+    raise OverlayError("Training config must be a JSON object.")
+  values = default_overlay()
+  for field in FIELDS:
+    if not field.path or field.kind == "note":
+      continue
+    found = _dig(payload, field.path)
+    if found is _MISSING:
+      continue
+    _put(values, field.path, _validate(field, found))
+  _check_relationships(values)
+  return values
+
+
+def panel_schema() -> dict:
+  """Tabs and fields the page renders. Defaults match :func:`default_overlay`."""
+  fields = []
+  for field in FIELDS:
+    item = {
+      "tab": field.tab,
+      "group": field.group,
+      "label": field.label,
+      "kind": field.kind,
+      "hint": field.hint,
+      "path": list(field.path),
+    }
+    if field.term:
+      item["term"] = field.term
+      item["role"] = field.role
+    if field.kind != "note":
+      item["default"] = _copy(field.default)
+    if field.low is not None:
+      item["min"] = field.low
+    if field.high is not None:
+      item["max"] = field.high
+    if field.step is not None:
+      item["step"] = field.step
+    if field.count_min:
+      item["countMin"] = field.count_min
+      item["countMax"] = field.count_max
+    if field.whole:
+      item["whole"] = True
+    fields.append(item)
+  return {"tabs": [{"id": tab_id, "label": label} for tab_id, label in _TABS], "fields": fields}
+
+
+def apply_env(cfg, overlay: dict) -> None:
+  """Write whitelisted overlay fields onto one freshly built teacher config."""
+  _apply_rewards(cfg, overlay["rewards"])
+  _apply_curriculum(cfg, overlay)
+  _apply_randomization(cfg, overlay["randomization"])
+  _apply_terrain(cfg, overlay["terrain"])
+  _apply_simulation(cfg, overlay["simulation"])
+  _apply_actuators(cfg, overlay)
+  _apply_observations(cfg, overlay)
+
+
+def apply_playback_rewards(cfg, overlay: dict) -> None:
+  """Write the armed reward weights onto a play or debug scene.
+
+  The viewer bars show each term times its weight. Playback clears the
+  curriculum, so the cost-of-transport step event is pointed at these knots
+  and the term starts at the schedule's value for iteration 0.
+  """
+  _apply_rewards(cfg, overlay["rewards"])
+  if "cot_weight" not in cfg.events or "cost_of_transport" not in cfg.rewards:
+    return
+  knots = [[int(pair[0]), float(pair[1])] for pair in overlay["curriculum"]["knots"]]
+  steps = int(overlay["hyperparams"]["steps_per_env"])
+  params = cfg.events["cot_weight"].params
+  params["knots"] = knots
+  params["steps_per_iter"] = steps
+  cfg.rewards["cost_of_transport"].weight = cot_weight(0, knots)
+
+
+def apply_debug_servos(cfg, overlay: dict) -> None:
+  """Write panel servo gains, action scales, and the control rate.
+
+  Command delay is cleared. Terrain and reset randomization stay as built.
+  """
+  patched = {"randomization": {"enabled": False}, "simulation": overlay["simulation"]}
+  _apply_actuators(cfg, patched)
+  sim = overlay["simulation"]
+  _apply_control_rate(cfg, int(sim["control_hz"]))
+  cfg.actions["hip_pos"].scale = float(sim["hip_action_scale"])
+  if "knee_tumble" in cfg.actions:
+    cfg.actions["knee_tumble"].scale = float(sim["knee_action_scale"])
+  else:
+    cfg.actions["knee_pos"].scale = float(sim["knee_action_scale"])
+  cfg.actions["wheel_vel"].scale = float(sim["wheel_action_scale"])
+
+
+def apply_ppo(agent_cfg: dict, overlay: dict) -> None:
+  """Write the hyperparameter tab onto an rsl-rl runner config."""
+  hyper = overlay["hyperparams"]
+  algo = agent_cfg["algorithm"]
+  algo["learning_rate"] = float(hyper["learning_rate"])
+  algo["entropy_coef"] = float(hyper["entropy_coef"])
+  algo["clip_param"] = float(hyper["clip_param"])
+  algo["gamma"] = float(hyper["gamma"])
+  algo["lam"] = float(hyper["lam"])
+  algo["num_learning_epochs"] = int(hyper["epochs"])
+  algo["num_mini_batches"] = int(hyper["minibatches"])
+  algo["desired_kl"] = float(hyper["desired_kl"])
+  agent_cfg["num_steps_per_env"] = int(hyper["steps_per_env"])
+  agent_cfg["save_interval"] = int(hyper["save_interval"])
+  agent_cfg["actor"]["hidden_dims"] = [int(value) for value in hyper["actor_hidden"]]
+  agent_cfg["critic"]["hidden_dims"] = [int(value) for value in hyper["critic_hidden"]]
+  agent_cfg["actor"]["encoder_hidden_dims"] = [int(value) for value in hyper["encoder_hidden"]]
+  agent_cfg["actor"]["latent_dim"] = int(hyper["latent_dim"])
+  agent_cfg["actor"]["distribution_cfg"]["init_std"] = float(hyper["init_std"])
+
+
+def layout_fingerprint(overlay: dict) -> dict:
+  """Shape-sensitive settings. Reward weights are not included.
+
+  History is stored in seconds. The control rate is included because it
+  changes how many samples that window becomes.
+  """
+  obs = overlay["observations"]
+  terms = []
+  for term in _TERMS:
+    entry = obs["terms"][term.id]
+    if not entry["enabled"]:
+      continue
+    history = entry["history_s"] if term.history_s is not None else 0.0
+    terms.append({
+      "id": term.id,
+      "group": term.group,
+      "history_s": _round(history),
+    })
+  hyper = overlay["hyperparams"]
+  return {
+    "terms": terms,
+    "scan_length": _round(obs["scan_length"]),
+    "scan_width": _round(obs["scan_width"]),
+    "scan_resolution": _round(obs["scan_resolution"]),
+    "control_hz": int(overlay["simulation"]["control_hz"]),
+    "actor_hidden": [int(value) for value in hyper["actor_hidden"]],
+    "critic_hidden": [int(value) for value in hyper["critic_hidden"]],
+    "encoder_hidden": [int(value) for value in hyper["encoder_hidden"]],
+    "latent_dim": int(hyper["latent_dim"]),
+  }
+
+
+def matches_default_layout(overlay: dict) -> bool:
+  """True when resume may still swap a legacy height scan."""
+  return layout_fingerprint(overlay) == layout_fingerprint(default_overlay())
+
+
+def assert_resume_layout(checkpoint: Path, overlay: dict) -> None:
+  """Reject a resume whose observation or network shape would not load."""
+  current = layout_fingerprint(overlay)
+  saved_path = checkpoint.parent / _LAYOUT_NAME
+  if saved_path.is_file():
+    saved = _read_json(saved_path, "Could not read the checkpoint layout.")
+  else:
+    saved = layout_fingerprint(default_overlay())
+  if saved != current:
+    raise OverlayError(
+      "This checkpoint was trained with a different observation layout or "
+      "network size. Start a new run, or restore those settings."
+    )
+
+
+def write_layout(log_dir: Path, overlay: dict) -> None:
+  """Store the shape fingerprint beside the checkpoints of a new run."""
+  path = log_dir / _LAYOUT_NAME
+  path.write_text(json.dumps(layout_fingerprint(overlay), indent=2) + "\n")
+
+
+def write_run_overlay(log_dir: Path, overlay: dict) -> None:
+  """Store the full overlay so play and course clips match this run."""
+  save_overlay(log_dir / _OVERLAY_NAME, overlay)
+
+
+def overlay_for_checkpoint(checkpoint: Path) -> dict | None:
+  """Return the overlay this checkpoint was trained with, if one was saved.
+
+  A full ``overlay.json`` wins. Older panel runs saved only the shape
+  fingerprint, which is enough to rebuild the actor inputs.
+  """
+  folder = checkpoint.parent
+  full = folder / _OVERLAY_NAME
+  if full.is_file():
+    return load_overlay(full)
+  layout_path = folder / _LAYOUT_NAME
+  if not layout_path.is_file():
+    return None
+  payload = _read_json(layout_path, "Could not read the checkpoint layout.")
+  if not isinstance(payload, dict):
+    return None
+  return _overlay_from_layout(payload)
+
+
+def apply_policy_shape(cfg, overlay: dict) -> None:
+  """Match actor inputs to ``overlay``. Rewards and terrain stay as built.
+
+  Playback clears the curriculum, so this only sets the control rate and the
+  observation vector those inputs depend on.
+  """
+  _apply_control_rate(cfg, int(overlay["simulation"]["control_hz"]))
+  _apply_observations(cfg, overlay)
+
+
+def install_checkpoint_policy(cfg, agent_cfg: dict, checkpoint: Path) -> None:
+  """Make a play scene and its PPO config match ``checkpoint``.
+
+  A run without a saved layout keeps the code defaults. The legacy height
+  scan is still swapped in for those checkpoints. A panel run keeps the
+  observation terms it was trained with, including ones the code leaves off.
+  """
+  from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
+    apply_checkpoint_height_scan,
+  )
+
+  overlay = overlay_for_checkpoint(checkpoint)
+  if overlay is not None:
+    apply_policy_shape(cfg, overlay)
+    apply_ppo(agent_cfg, overlay)
+  if overlay is None or matches_default_layout(overlay):
+    apply_checkpoint_height_scan(cfg, checkpoint)
+
+
+def load_overlay(path: Path) -> dict:
+  """Read a config file and drop anything that is not a known field."""
+  payload = _read_json(path, "Could not read the training config.")
+  if not isinstance(payload, dict):
+    raise OverlayError("Training config must be a JSON object.")
+  return parse_overlay(payload)
+
+
+def save_overlay(path: Path, overlay: dict) -> None:
+  """Write one overlay JSON file, creating parent folders."""
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps(overlay, indent=2) + "\n")
+
+
+def active_config_path(root: Path) -> Path:
+  """Path of the overlay the next training launch will load."""
+  return root / _PANEL_DIR / _ACTIVE_NAME
+
+
+def read_active(root: Path) -> tuple[dict, str]:
+  """Return the armed overlay and a warning when the file could not be read."""
+  path = active_config_path(root)
+  if not path.is_file():
+    return default_overlay(), ""
+  try:
+    return load_overlay(path), ""
+  except OverlayError as exc:
+    return default_overlay(), str(exc)
+
+
+def write_active(root: Path, overlay: dict) -> None:
+  """Save the overlay the panel will pass to the next training launch."""
+  save_overlay(active_config_path(root), overlay)
+
+
+def read_launch(root: Path) -> dict:
+  """Return the last training launch, or the page defaults."""
+  path = root / _PANEL_DIR / _LAUNCH_NAME
+  if not path.is_file():
+    return _default_launch()
+  try:
+    payload = json.loads(path.read_text())
+  except (OSError, json.JSONDecodeError):
+    return _default_launch()
+  if not isinstance(payload, dict):
+    return _default_launch()
+  return _coerce_launch(payload)
+
+
+def write_launch(root: Path, body: dict) -> dict:
+  """Remember the robots, updates, processor, and run suffix from a start."""
+  launch = _coerce_launch(body)
+  path = root / _PANEL_DIR / _LAUNCH_NAME
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps(launch, indent=2) + "\n")
+  return launch
+
+
+def read_appearance(root: Path) -> tuple[dict, bool]:
+  """Return the display settings and whether a saved file exists."""
+  path = root / _PANEL_DIR / _APPEARANCE_NAME
+  if not path.is_file():
+    return _default_appearance(), False
+  try:
+    payload = json.loads(path.read_text())
+  except (OSError, json.JSONDecodeError):
+    return _default_appearance(), False
+  if not isinstance(payload, dict):
+    return _default_appearance(), False
+  return _coerce_appearance(payload), True
+
+
+def write_appearance(root: Path, body: dict) -> dict:
+  """Remember the theme, brightness, and training-params fold."""
+  appearance = _coerce_appearance(body)
+  path = root / _PANEL_DIR / _APPEARANCE_NAME
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps(appearance, indent=2) + "\n")
+  return appearance
+
+
+def ensure_active(root: Path) -> Path:
+  """Create the armed file from the code defaults when it is missing."""
+  path = active_config_path(root)
+  if not path.is_file():
+    write_active(root, default_overlay())
+  return path
+
+
+def list_presets(root: Path) -> dict[str, list[str]]:
+  """Preset names saved for each tab, in alphabetical order."""
+  found = {}
+  for tab in _TAB_IDS:
+    folder = root / _PANEL_DIR / _PRESET_DIR / tab
+    if not folder.is_dir():
+      found[tab] = []
+      continue
+    found[tab] = sorted(path.stem for path in folder.glob("*.json") if path.is_file())
+  return found
+
+
+def save_preset(root: Path, tab: str, name: object, overlay: dict) -> None:
+  """Store one tab of ``overlay`` under ``name``."""
+  path = _preset_file(root, tab, name)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps(overlay[tab], indent=2) + "\n")
+
+
+def load_preset(root: Path, tab: str, name: object) -> dict:
+  """Replace one tab in the armed overlay and return the merged result."""
+  path = _preset_file(root, tab, name)
+  if not path.is_file():
+    raise OverlayError("Preset not found.")
+  payload = _read_json(path, "Preset is not valid JSON.")
+  if not isinstance(payload, dict):
+    raise OverlayError("Preset is not valid JSON.")
+  current, _warning = read_active(root)
+  current[tab] = payload
+  parsed = parse_overlay(current)
+  write_active(root, parsed)
+  return parsed
+
+
+def dated_run_folder(raw: object, *, moment: datetime | None = None) -> str:
+  """Return ``YYYY-MM-DD_name``. A blank name keeps the clock time after the date."""
+  now = moment or datetime.now()
+  name = clean_run_name(raw)
+  if name is None:
+    return now.strftime("%Y-%m-%d_%H-%M-%S")
+  return f"{now.strftime('%Y-%m-%d')}_{name}"
+
+
+def clean_run_name(raw: object) -> str | None:
+  """Return a folder name, or None when the caller left it blank."""
+  if raw is None:
+    return None
+  if not isinstance(raw, str):
+    raise OverlayError("Run name must be text.")
+  text = raw.strip()
+  if not text:
+    return None
+  if _RUN_NAME.fullmatch(text) is None:
+    raise OverlayError("Use letters, numbers, _ and - only, and start with a letter or number.")
+  return text
+
+
+def resolve_teacher_run(root: Path, raw: object) -> Path:
+  """Resolve a privileged-teacher run directory under the log root."""
+  if not isinstance(raw, str) or not raw.strip():
+    raise OverlayError("Choose a run.")
+  path = Path(raw)
+  if not path.is_absolute():
+    path = root / path
+  path = path.resolve()
+  experiment = (root / _EXPERIMENT).resolve()
+  if path.parent != experiment or not path.is_dir():
+    raise OverlayError("Choose a privileged teacher run.")
+  return path
+
+
+def rename_teacher_run(root: Path, raw: object, new_name: object) -> str:
+  """Rename a run folder and return its path relative to ``root``."""
+  path = resolve_teacher_run(root, raw)
+  name = clean_run_name(new_name)
+  if name is None:
+    raise OverlayError("Name the run.")
+  dest = path.parent / name
+  if dest.exists():
+    raise OverlayError("A run with that name already exists.")
+  path.rename(dest)
+  return dest.resolve().relative_to(root.resolve()).as_posix()
+
+
+def _apply_rewards(cfg, rewards: dict) -> None:
+  """Set weights and the scalar kernel already stored on each term."""
+  for name, spec in rewards.items():
+    term = cfg.rewards.get(name)
+    if term is None:
+      raise OverlayError(f"Unknown reward '{name}'.")
+    if "weight" in spec:
+      term.weight = float(spec["weight"])
+    for key in ("std", "target_height", "force_ref", "command_min", "stall_speed"):
+      if key in spec:
+        term.params[key] = float(spec[key])
+
+
+def _apply_curriculum(cfg, overlay: dict) -> None:
+  """Pass the ramp and level rules through the curriculum term params."""
+  curriculum = overlay["curriculum"]
+  steps = int(overlay["hyperparams"]["steps_per_env"])
+  knots = [[int(pair[0]), float(pair[1])] for pair in curriculum["knots"]]
+  levels = cfg.curriculum["terrain_levels"].params
+  levels["promote_distance_m"] = float(curriculum["promote_distance_m"])
+  levels["demote_fraction"] = float(curriculum["demote_fraction"])
+  columns = cfg.curriculum["terrain_columns"].params
+  columns["unlock_iteration"] = int(curriculum["unlock_iteration"])
+  columns["speed_bump_unlock_iteration"] = int(curriculum["speed_bump_unlock_iteration"])
+  columns["steps_per_iter"] = steps
+  cfg.curriculum["teacher_schedule"].params["knots"] = knots
+  cfg.curriculum["teacher_schedule"].params["steps_per_iter"] = steps
+  cfg.events["cot_weight"].params["knots"] = knots
+  cfg.events["cot_weight"].params["steps_per_iter"] = steps
+
+
+def _apply_randomization(cfg, rand: dict) -> None:
+  """Replace the reset ranges. The master switch removes every draw."""
+  if not rand.get("enabled", True):
+    _disable_randomization(cfg)
+    return
+  _require_event(cfg, "wheel_friction").params["ranges"] = _pair(rand["friction"])
+  _require_event(cfg, "torso_mass").params["ranges"] = _pair(rand["mass_scale"])
+  _require_event(cfg, "motor_effort").params["effort_limit_range"] = _pair(rand["effort_scale"])
+  _require_event(cfg, "base_com").params["ranges"] = {
+    0: _pair(rand["com_x"]),
+    1: _pair(rand["com_y"]),
+    2: _pair(rand["com_z"]),
+  }
+  if not rand["push_enabled"]:
+    cfg.events.pop("push_robot", None)
+    return
+  velocity = _require_event(cfg, "push_robot").params["velocity_range"]
+  for axis in _PUSH:
+    velocity[axis] = _pair(rand[f"push_{axis}"])
+
+
+def _disable_randomization(cfg) -> None:
+  """Drop the reset draws so friction, mass, COM, effort, and pushes stay nominal."""
+  for name in (
+    "wheel_friction",
+    "torso_mass",
+    "motor_effort",
+    "base_com",
+    "push_robot",
+  ):
+    cfg.events.pop(name, None)
+
+
+def _apply_terrain(cfg, terrain: dict) -> None:
+  """Keep the enabled columns and write the numeric shape fields."""
+  generator = cfg.scene.terrain.terrain_generator
+  if generator is None:
+    raise OverlayError("This scene has no terrain generator.")
+  kept = {
+    name: generator.sub_terrains[name]
+    for name in list(generator.sub_terrains)
+    if terrain["columns"].get(name, False)
+  }
+  if not kept:
+    raise OverlayError("Enable at least one terrain column.")
+  generator.sub_terrains = kept
+  generator.num_cols = len(kept)
+  generator.num_rows = int(terrain["num_rows"])
+  generator.size = (float(terrain["tile_x"]), float(terrain["tile_y"]))
+  _retune_columns(kept, terrain)
+
+
+def _retune_columns(subs: dict, terrain: dict) -> None:
+  """Write bump, wave, stair, and cube numbers onto columns that remain."""
+  radii = tuple(float(value) for value in terrain["bump_radii"])
+  for name in ("speed_bump_round", "speed_bump_square"):
+    if name in subs:
+      subs[name] = replace(subs[name], height_radii=radii)
+  if "wave" in subs:
+    subs["wave"] = replace(subs["wave"], amplitude_range=_pair(terrain["wave_amplitude"]))
+  stairs = _pair(terrain["stair_height"])
+  for name in ("pyramid_stairs", "pyramid_stairs_inv"):
+    if name in subs:
+      subs[name] = replace(subs[name], step_height_range=stairs)
+  if "random_grid" not in subs:
+    return
+  low, high = box_random_grid(proportion=1.0).grid_height_range
+  scale = float(terrain["cube_height_scale"])
+  subs["random_grid"] = replace(
+    subs["random_grid"],
+    grid_height_range=(low, low + (high - low) * scale),
+  )
+
+
+def _apply_simulation(cfg, sim: dict) -> None:
+  """Command bounds, episode length, control rate, and action scales."""
+  twist = cfg.commands["twist"]
+  twist.ranges.lin_vel_x = _pair(sim["lin_vel_x"])
+  twist.ranges.ang_vel_z = _pair(sim["ang_vel_z"])
+  twist.rel_standing_envs = float(sim["standing_fraction"])
+  twist.rel_heading_envs = float(sim["heading_fraction"])
+  twist.rel_forward_envs = float(sim["forward_fraction"])
+  cfg.episode_length_s = float(sim["episode_length_s"])
+  _apply_control_rate(cfg, int(sim["control_hz"]))
+  cfg.actions["hip_pos"].scale = float(sim["hip_action_scale"])
+  if "knee_tumble" in cfg.actions:
+    cfg.actions["knee_tumble"].scale = float(sim["knee_action_scale"])
+  else:
+    cfg.actions["knee_pos"].scale = float(sim["knee_action_scale"])
+  cfg.actions["wheel_vel"].scale = float(sim["wheel_action_scale"])
+
+
+def _apply_control_rate(cfg, hz: int) -> None:
+  """Set decimation so the policy step is ``1 / hz`` of the fixed physics step."""
+  dt = float(cfg.sim.mujoco.timestep)
+  step = 1.0 / hz
+  decimation = int(round(step / dt))
+  if decimation < 1 or abs(decimation * dt - step) > 1e-9:
+    raise OverlayError(
+      f"Control rate {hz} Hz does not divide the {dt * 1000:.4g} ms physics step."
+    )
+  cfg.decimation = decimation
+
+
+def _apply_actuators(cfg, overlay: dict) -> None:
+  """Delay every actuator. Hips and knees also take the servo gains."""
+  rand = overlay["randomization"]
+  sim = overlay["simulation"]
+  if rand.get("enabled", True):
+    low, high = int(rand["delay_lags"][0]), int(rand["delay_lags"][1])
+  else:
+    low, high = 0, 0
+  robot = cfg.scene.entities["robot"]
+  assert robot.articulation is not None
+  updated = []
+  for actuator in robot.articulation.actuators:
+    names = actuator.target_names_expr
+    changes = {"delay_min_lag": low, "delay_max_lag": high}
+    if _name_ends(names, "_hip"):
+      changes["stiffness"] = float(sim["hip_stiffness"])
+      changes["damping"] = float(sim["hip_damping"])
+    if _name_ends(names, "_knee"):
+      changes["stiffness"] = float(sim["knee_position_gain"])
+      changes["damping"] = float(sim["knee_velocity_gain"])
+    updated.append(replace(actuator, **changes))
+  robot.articulation.actuators = tuple(updated)
+
+
+def _apply_observations(cfg, overlay: dict) -> None:
+  """Enable terms, then set history and the height-scan grid. Proprio stays clean."""
+  _apply_observation_group(cfg, overlay, "proprio", noisy=False)
+  _apply_observation_group(cfg, overlay, "proprio_clean", noisy=False)
+  _apply_observation_group(cfg, overlay, "privileged", noisy=False)
+  _apply_scan(cfg, overlay["observations"])
+
+
+def _apply_observation_group(cfg, overlay: dict, group_name: str, noisy: bool) -> None:
+  """Rewrite one observation group from the term switches."""
+  terms = cfg.observations[group_name].terms
+  step_dt = float(cfg.sim.mujoco.timestep) * int(cfg.decimation)
+  kind = "privileged" if group_name == "privileged" else "proprio"
+  for term in _TERMS:
+    if term.group != kind:
+      continue
+    entry = overlay["observations"]["terms"][term.id]
+    if not entry["enabled"]:
+      terms.pop(term.id, None)
+      continue
+    history = _history_length(float(entry.get("history_s", 0.0)), step_dt)
+    if term.id not in terms:
+      if term.id != "joint_pos":
+        raise OverlayError(f"{term.label} is not installed on this robot.")
+      terms[term.id] = _joint_pos_term(noisy=noisy, history_length=history)
+      continue
+    if term.history_s is not None:
+      terms[term.id].history_length = history
+    if noisy and term.noise is not None:
+      terms[term.id].noise = _noise(float(entry["noise"]))
+  if not terms:
+    label = "Privileged" if kind == "privileged" else "Proprio"
+    raise OverlayError(f"{label} needs at least one observation.")
+
+
+def _apply_scan(cfg, obs: dict) -> None:
+  """Point the privileged scan at the overlay length, width, and resolution."""
+  length = float(obs["scan_length"])
+  front_x = _WAIST_FROM_ROOT_X + _FRONT_FACE_X + _TEACHER_SCAN_LOOKAHEAD_M
+  sensor = _height_scan(cfg)
+  sensor.pattern = GridPatternCfg(
+    size=(length, float(obs["scan_width"])),
+    resolution=float(obs["scan_resolution"]),
+    offset=(front_x - length / 2.0, 0.0),
+  )
+
+
+def _joint_pos_term(*, noisy: bool, history_length: int) -> ObservationTermCfg:
+  """Actuated joint position from the true joint angle."""
+  return ObservationTermCfg(
+    func=finite_joint_pos_rel,
+    params={
+      "biased": noisy,
+      "asset_cfg": SceneEntityCfg("robot", joint_names=_ACTUATED_JOINTS),
+    },
+    history_length=history_length,
+  )
+
+
+def _history_length(seconds: float, step_dt: float) -> int:
+  """Samples covering ``seconds``, including the current step. Zero stays one frame."""
+  if seconds <= 0.0:
+    return 0
+  if step_dt <= 0.0:
+    raise OverlayError("Policy step must be positive before history is counted.")
+  return max(1, round(seconds / step_dt) + 1)
+
+
+def _noise(width: float):
+  """Uniform noise of the given half-width, or none when the width is zero."""
+  if width <= 0.0:
+    return None
+  return Unoise(n_min=-width, n_max=width)
+
+
+def _height_scan(cfg):
+  """The privileged height-scan sensor installed by the teacher builder."""
+  for sensor in cfg.scene.sensors or ():
+    if sensor.name == "privileged_height_scan":
+      return sensor
+  raise OverlayError("This scene has no privileged height scan.")
+
+
+def _require_event(cfg, name: str):
+  """Return one event, or reject the overlay if the scene does not have it."""
+  event = cfg.events.get(name)
+  if event is None:
+    raise OverlayError(f"This scene has no '{name}' randomization.")
+  return event
+
+
+def _name_ends(names, suffix: str) -> bool:
+  """True when an actuator expression targets joints with this suffix."""
+  return any(str(name).endswith(suffix) for name in names)
+
+
+def _pair(value) -> tuple[float, float]:
+  """Two floats for a min/max field."""
+  return (float(value[0]), float(value[1]))
+
+
+def _check_relationships(values: dict) -> None:
+  """Reject combinations that would build an empty scene or observation."""
+  if not any(values["terrain"]["columns"].values()):
+    raise OverlayError("Enable at least one terrain column.")
+  for kind, label in (("proprio", "Proprio"), ("privileged", "Privileged")):
+    enabled = [
+      term.id
+      for term in _TERMS
+      if term.group == kind and values["observations"]["terms"][term.id]["enabled"]
+    ]
+    if not enabled:
+      raise OverlayError(f"{label} needs at least one observation.")
+
+
+def _preset_file(root: Path, tab: str, name: object) -> Path:
+  """Path for one named preset. The name is a single safe filename."""
+  if tab not in _TAB_IDS:
+    raise OverlayError("Unknown tab.")
+  cleaned = clean_run_name(name)
+  if cleaned is None:
+    raise OverlayError("Name the preset.")
+  return root / _PANEL_DIR / _PRESET_DIR / tab / f"{cleaned}.json"
+
+
+def _read_json(path: Path, message: str):
+  """Load a JSON file or raise :class:`OverlayError` with ``message``."""
+  try:
+    return json.loads(Path(path).read_text())
+  except (OSError, json.JSONDecodeError) as exc:
+    raise OverlayError(message) from exc
+
+
+def _validate(field: Field, value: object):
+  """Coerce one field, or raise :class:`OverlayError`."""
+  if field.kind in ("bool", "slide"):
+    return _as_bool(value, field.label)
+  if field.kind == "int":
+    return _as_int(value, field)
+  if field.kind == "float":
+    return _as_float(value, field)
+  if field.kind == "range":
+    return _as_range(value, field)
+  if field.kind == "knots":
+    return _as_knots(value, field)
+  if field.kind == "float_list":
+    return _as_number_list(value, field, whole=False)
+  if field.kind == "int_list":
+    return _as_number_list(value, field, whole=True)
+  raise OverlayError(f"Unknown field {field.label}.")
+
+
+def _as_bool(value: object, label: str) -> bool:
+  """Require a real JSON boolean."""
+  if not isinstance(value, bool):
+    raise OverlayError(f"{label} must be on or off.")
+  return value
+
+
+def _as_float(value: object, field: Field) -> float:
+  """Finite float inside the field bounds."""
+  number = _finite(value, field.label)
+  _bounds(number, field.label, field.low, field.high)
+  return number
+
+
+def _as_int(value: object, field: Field) -> int:
+  """Whole number inside the field bounds."""
+  number = _whole(value, field.label)
+  _bounds(number, field.label, field.low, field.high)
+  return number
+
+
+def _as_range(value: object, field: Field) -> list:
+  """A min/max pair with the minimum first."""
+  if not isinstance(value, (list, tuple)) or len(value) != 2:
+    raise OverlayError(f"{field.label} needs a minimum and a maximum.")
+  if field.whole:
+    pair = [_whole(value[0], field.label), _whole(value[1], field.label)]
+  else:
+    pair = [_finite(value[0], field.label), _finite(value[1], field.label)]
+  _bounds(pair[0], field.label, field.low, field.high)
+  _bounds(pair[1], field.label, field.low, field.high)
+  if pair[0] > pair[1]:
+    raise OverlayError(f"{field.label} minimum must not exceed the maximum.")
+  return pair
+
+
+def _as_knots(value: object, field: Field) -> list[list]:
+  """Two to eight increasing ``[iteration, weight]`` points."""
+  if not isinstance(value, list) or not 2 <= len(value) <= 8:
+    raise OverlayError("The cost of transport ramp needs 2 to 8 points.")
+  points = []
+  for item in value:
+    if not isinstance(item, (list, tuple)) or len(item) != 2:
+      raise OverlayError("Each ramp point needs an iteration and a weight.")
+    iteration = _whole(item[0], "Ramp iteration")
+    weight = _finite(item[1], "Ramp weight")
+    _bounds(iteration, "Ramp iteration", 0, 1_000_000)
+    _bounds(weight, "Ramp weight", field.low, field.high)
+    points.append([iteration, weight])
+  iterations = [point[0] for point in points]
+  if iterations != sorted(set(iterations)):
+    raise OverlayError("Ramp iterations must increase.")
+  return points
+
+
+def _as_number_list(value: object, field: Field, whole: bool) -> list:
+  """A list whose length and entries stay inside the field bounds."""
+  if (
+    not isinstance(value, list)
+    or len(value) < field.count_min
+    or len(value) > field.count_max
+  ):
+    raise OverlayError(
+      f"{field.label} needs {field.count_min} to {field.count_max} numbers."
+    )
+  numbers = []
+  for item in value:
+    number = _whole(item, field.label) if whole else _finite(item, field.label)
+    _bounds(number, field.label, field.low, field.high)
+    numbers.append(number)
+  return numbers
+
+
+def _finite(value: object, label: str) -> float:
+  """A finite float. Booleans are rejected because they are integers."""
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise OverlayError(f"{label} must be a number.")
+  if not math.isfinite(value):
+    raise OverlayError(f"{label} must be a finite number.")
+  return float(value)
+
+
+def _whole(value: object, label: str) -> int:
+  """An integer, including a float that has no fractional part."""
+  if isinstance(value, bool):
+    raise OverlayError(f"{label} must be a whole number.")
+  if isinstance(value, int):
+    return value
+  if isinstance(value, float) and value.is_integer():
+    return int(value)
+  raise OverlayError(f"{label} must be a whole number.")
+
+
+def _bounds(value: float, label: str, low: float | None, high: float | None) -> None:
+  """Reject a number outside the optional inclusive bounds."""
+  if low is not None and value < low:
+    raise OverlayError(f"{label} must be at least {low:g}.")
+  if high is not None and value > high:
+    raise OverlayError(f"{label} must be at most {high:g}.")
+
+
+def _dig(tree: object, path: Sequence[str]):
+  """Return the value at ``path``, or :data:`_MISSING` when a level is absent."""
+  cursor = tree
+  for key in path:
+    if not isinstance(cursor, dict) or key not in cursor:
+      return _MISSING
+    cursor = cursor[key]
+  return cursor
+
+
+def _put(tree: dict, path: Sequence[str], value: object) -> None:
+  """Set ``path``, creating intermediate objects."""
+  cursor = tree
+  for key in path[:-1]:
+    found = cursor.get(key)
+    if not isinstance(found, dict):
+      found = {}
+      cursor[key] = found
+    cursor = found
+  cursor[path[-1]] = value
+
+
+def _copy(value: object):
+  """Copy lists so a caller cannot mutate the field table."""
+  if isinstance(value, list):
+    return [_copy(item) for item in value]
+  return value
+
+
+def _overlay_from_layout(layout: dict) -> dict:
+  """Rebuild actor inputs from a shape fingerprint."""
+  overlay = default_overlay()
+  listed = {
+    item["id"]: item
+    for item in layout.get("terms", [])
+    if isinstance(item, dict) and "id" in item
+  }
+  for term in _TERMS:
+    entry = overlay["observations"]["terms"][term.id]
+    saved = listed.get(term.id)
+    entry["enabled"] = saved is not None
+    if saved is not None and "history_s" in entry:
+      entry["history_s"] = float(saved.get("history_s", entry["history_s"]))
+  observations = overlay["observations"]
+  for key in ("scan_length", "scan_width", "scan_resolution"):
+    if key in layout:
+      observations[key] = float(layout[key])
+  if "control_hz" in layout:
+    overlay["simulation"]["control_hz"] = int(layout["control_hz"])
+  hyper = overlay["hyperparams"]
+  for key in ("actor_hidden", "critic_hidden", "encoder_hidden"):
+    if key in layout:
+      hyper[key] = [int(value) for value in layout[key]]
+  if "latent_dim" in layout:
+    hyper["latent_dim"] = int(layout["latent_dim"])
+  return overlay
+
+
+def _default_appearance() -> dict:
+  """Phosphor theme, full brightness, and the training params left open."""
+  return {
+    "theme": "green",
+    "brightness": _APPEARANCE_BRIGHTNESS,
+    "train_open": True,
+  }
+
+
+def _coerce_appearance(payload: dict) -> dict:
+  """Keep a known theme, a brightness from 0 to 100, and the fold state."""
+  appearance = _default_appearance()
+  theme = payload.get("theme")
+  brightness = payload.get("brightness")
+  train_open = payload.get("train_open")
+  if theme in _APPEARANCE_THEMES:
+    appearance["theme"] = theme
+  if isinstance(brightness, (int, float)) and not isinstance(brightness, bool):
+    appearance["brightness"] = round(min(100.0, max(0.0, float(brightness))), 1)
+  if isinstance(train_open, bool):
+    appearance["train_open"] = train_open
+  elif "train_open" not in payload:
+    appearance.pop("train_open")
+  return appearance
+
+
+def _default_launch() -> dict:
+  """Env count, update count, processor, and the name typed in the panel."""
+  return {
+    "num_envs": _LAUNCH_ENVS,
+    "max_iterations": _LAUNCH_UPDATES,
+    "device": "auto",
+    "run_name": "",
+  }
+
+
+def _coerce_launch(payload: dict) -> dict:
+  """Keep only launch fields that are in range."""
+  launch = _default_launch()
+  envs = payload.get("num_envs")
+  updates = payload.get("max_iterations")
+  device = payload.get("device")
+  run_name = payload.get("run_name", "")
+  if isinstance(envs, int) and not isinstance(envs, bool) and 1 <= envs <= 16384:
+    launch["num_envs"] = envs
+  if isinstance(updates, int) and not isinstance(updates, bool) and 1 <= updates <= 100_000:
+    launch["max_iterations"] = updates
+  if device in _LAUNCH_DEVICES:
+    launch["device"] = device
+  if isinstance(run_name, str):
+    launch["run_name"] = run_name.strip()
+  return launch
+
+
+def _round(value: float) -> float:
+  """Stable float for fingerprint comparison."""
+  return round(float(value), 6)
+
+
+def _num(path, tab, group, label, default, step, low, high, hint=""):
+  """One float field."""
+  return Field(
+    path=path, tab=tab, group=group, label=label, kind="float",
+    default=default, low=low, high=high, step=step, hint=hint,
+  )
+
+
+def _whole_num(path, tab, group, label, default, step, low, high, hint=""):
+  """One integer field."""
+  return Field(
+    path=path, tab=tab, group=group, label=label, kind="int",
+    default=default, low=low, high=high, step=step, hint=hint, whole=True,
+  )
+
+
+def _span(path, tab, group, label, default, step, low, high, whole=False, hint=""):
+  """One minimum/maximum field."""
+  return Field(
+    path=path, tab=tab, group=group, label=label, kind="range",
+    default=list(default), low=low, high=high, step=step, hint=hint, whole=whole,
+  )
+
+
+def _switch(path, tab, group, label, default, hint="", term="", role=""):
+  """One checkbox."""
+  return Field(
+    path=path, tab=tab, group=group, label=label, kind="bool",
+    default=default, hint=hint, term=term, role=role,
+  )
+
+
+def _note(tab, group, label, hint):
+  """Text with no stored value."""
+  return Field(path=(), tab=tab, group=group, label=label, kind="note", hint=hint)
+
+
+def _reward_fields() -> list[Field]:
+  """Weights and the kernels already attached to those reward terms."""
+  rows = (
+    ("track_linear_velocity", "weight", "Reward weights", "Forward tracking", TEACHER_FORWARD_TRACK_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("track_linear_velocity", "std", "Reward weights", "Forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
+    ("track_angular_velocity", "weight", "Reward weights", "Yaw tracking", TEACHER_YAW_TRACK_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("track_angular_velocity", "std", "Reward weights", "Yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
+    ("nominal_ride_height", "weight", "Reward weights", "Ride height", TEACHER_RIDE_HEIGHT_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("nominal_ride_height", "std", "Reward weights", "Height width", _RIDE_STD, 0.01, 0.01, 5),
+    ("nominal_ride_height", "target_height", "Reward weights", "Target height", RIDE_HEIGHT_MAX, 0.01, 0.05, 1.5),
+    ("wheel_contact", "weight", "Reward weights", "Wheel contact", TEACHER_WHEEL_CONTACT_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("upright", "weight", "Penalty weights", "Upright", TEACHER_UPRIGHT_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("wheel_wheel_collision", "weight", "Penalty weights", "Wheel collision", TEACHER_WHEEL_COLLISION_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("action_rate_l2", "weight", "Penalty weights", "Action rate", TEACHER_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("limb_torque_l2", "weight", "Penalty weights", "Motor torque", TEACHER_LIMB_TORQUE_WEIGHT, 0.00001, -0.01, 0.01),
+    ("body_ang_vel_xy_l2", "weight", "Penalty weights", "Roll and pitch rate", TEACHER_ROLL_PITCH_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("torso_contact", "weight", "Penalty weights", "Torso contact", TEACHER_TORSO_CONTACT_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("torso_contact", "force_ref", "Penalty weights", "Torso force reference", TEACHER_TORSO_CONTACT_FORCE_REF_N, 1, 1, 200),
+    ("wheel_slip", "weight", "Penalty weights", "Wheel slip", TEACHER_SLIP_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("body_roll_l2", "weight", "Penalty weights", "Body roll", TEACHER_BODY_ROLL_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("tumble_climb", "weight", "Reward weights", "Tumble climb", TEACHER_TUMBLE_CLIMB_WEIGHT, _WEIGHT_STEP, -5, 5),
+    ("tumble_climb", "command_min", "Reward weights", "Tumble climb command", TUMBLE_CLIMB_COMMAND_MIN, 0.05, 0, 3),
+    ("tumble_climb", "stall_speed", "Reward weights", "Tumble climb stall", TUMBLE_CLIMB_STALL_SPEED, 0.05, 0, 2),
+  )
+  fields = [
+    _note(
+      "rewards",
+      "Reward weights",
+      "Cost of transport",
+      "Cost of transport is set by the curriculum ramp, not a weight on this tab. A width is the kernel tolerance: larger treats a miss more like a hit.",
+    )
+  ]
+  hints = {
+    ("nominal_ride_height", "target_height"): "Meters of torso clearance the ride-height kernel aims for.",
+    ("torso_contact", "force_ref"): "Newtons. The torso-contact penalty saturates at this force.",
+    ("tumble_climb", "weight"): "Scales the raw tumble action while stalled on stairs or a bump. The action is capped at the spin threshold.",
+    ("tumble_climb", "command_min"): "Forward command, in m/s, required before the tumble climb bonus turns on.",
+    ("tumble_climb", "stall_speed"): "Body forward speed below this, in m/s, counts as stalled.",
+  }
+  for name, key, group, label, default, step, low, high in rows:
+    fields.append(_num(
+      ("rewards", name, key), "rewards", group, label, default, step, low, high,
+      hints.get((name, key), ""),
+    ))
+  return fields
+
+
+def _curriculum_fields() -> list[Field]:
+  """Ramp points, the column gate, and the row-promotion rule."""
+  knots = Field(
+    path=("curriculum", "knots"),
+    tab="curriculum",
+    group="Reward ramp",
+    label="Cost of transport",
+    kind="knots",
+    default=[[int(iteration), float(weight)] for iteration, weight in DEFAULT_KNOTS],
+    low=0,
+    high=20,
+    step=0.001,
+    hint="Each point is a PPO iteration and the weight there. The line between two points is a ramp, so a rise starts at the earlier point. The last weight is held.",
+  )
+  return [
+    knots,
+    _whole_num(
+      ("curriculum", "unlock_iteration"), "curriculum", "Terrain unlock",
+      "Column unlock iteration", PHASE_A_END, 10, 0, 1_000_000,
+      "Learning iteration when stairs, rough, cubes, and other non-bump columns open.",
+    ),
+    _whole_num(
+      ("curriculum", "speed_bump_unlock_iteration"),
+      "curriculum",
+      "Terrain unlock",
+      "Speed bump unlock",
+      DEFAULT_SPEED_BUMP_UNLOCK,
+      10,
+      0,
+      1_000_000,
+      "Learning iteration when round and square speed-bump columns open.",
+    ),
+    _num(
+      ("curriculum", "promote_distance_m"), "curriculum", "Level advancement",
+      "Promote distance", _TEACHER_TILE_SIZE[0] / 4, 0.1, 0.1, 8,
+      "Meters along the spawn heading before the robot moves up a row.",
+    ),
+    _num(
+      ("curriculum", "demote_fraction"), "curriculum", "Level advancement",
+      "Demote fraction", 0.25, 0.05, 0, 1,
+      "Fraction of the commanded distance. Below this, the robot moves down a row.",
+    ),
+  ]
+
+
+def _observation_fields() -> list[Field]:
+  """Active terms, the optional joint position, and the height scan."""
+  fields = [
+    _note(
+      "observations",
+      "Proprio",
+      "Shape",
+      "History is seconds of past samples. Turning a term off, or changing history, the scan, or the control rate, starts a new network.",
+    )
+  ]
+  for term in _TERMS:
+    group = "Privileged" if term.group == "privileged" else "Proprio"
+    base = ("observations", "terms", term.id)
+    fields.append(_switch(
+      (*base, "enabled"), "observations", group, term.label, term.enabled,
+      term=term.id, role="enabled",
+    ))
+    if term.noise is not None:
+      fields.append(replace(
+        _num(
+          (*base, "noise"), "observations", group, f"{term.label} noise",
+          term.noise, 0.01, 0, 1,
+        ),
+        role="noise",
+        term=term.id,
+      ))
+    if term.history_s is not None:
+      fields.append(replace(
+        _num(
+          (*base, "history_s"), "observations", group, f"{term.label} history",
+          term.history_s, 0.05, 0, 2,
+          "Seconds of history, including the current step.",
+        ),
+        role="history",
+        term=term.id,
+      ))
+  fields.extend((
+    _num(("observations", "scan_length"), "observations", "Height scan", "Scan length", _TEACHER_SCAN_LENGTH, 0.05, 0.4, 3, "Meters, along the robot."),
+    _num(("observations", "scan_width"), "observations", "Height scan", "Scan width", _TEACHER_SCAN_WIDTH, 0.05, 0.2, 2, "Meters, across the robot."),
+    _num(("observations", "scan_resolution"), "observations", "Height scan", "Scan resolution", _TEACHER_SCAN_RESOLUTION, 0.01, 0.02, 0.2, "Meters between rays. Finer makes a larger network."),
+  ))
+  return fields
+
+
+def _randomization_fields() -> list[Field]:
+  """Reset ranges for friction, mass, COM, effort, delay, bias, and pushes."""
+  fields = [
+    Field(
+      path=("randomization", "enabled"),
+      tab="randomization",
+      group="Master",
+      label="Randomization",
+      kind="slide",
+      default=True,
+      hint="1 draws a new value each reset. 0 holds friction, mass, center of mass, effort, delay, encoder bias, and pushes at their nominal values.",
+    ),
+    _note(
+      "randomization", "Body", "Sampling",
+      "Each pair is a minimum and a maximum. One value is drawn inside it on every reset.",
+    ),
+    _span(("randomization", "friction"), "randomization", "Body", "Wheel friction", _TEACHER_FRICTION, 0.05, 0, 3, hint="Sliding friction coefficient. The same draw is used on every wheel."),
+    _span(("randomization", "mass_scale"), "randomization", "Body", "Torso mass scale", _TEACHER_MASS_SCALE, 0.05, 0.2, 2, hint="Multiplier on back-torso mass. Inertia is not scaled."),
+    _span(("randomization", "effort_scale"), "randomization", "Body", "Effort scale", _TEACHER_EFFORT_SCALE, 0.05, 0.2, 2, hint="Multiplier on every motor's torque limit."),
+    _span(("randomization", "com_x"), "randomization", "Body", "COM x", _COM["com_x"], 0.005, -0.2, 0.2, hint="Meters added to the torso center of mass, forward."),
+    _span(("randomization", "com_y"), "randomization", "Body", "COM y", _COM["com_y"], 0.005, -0.2, 0.2, hint="Meters added to the torso center of mass, to the left."),
+    _span(("randomization", "com_z"), "randomization", "Body", "COM z", _COM["com_z"], 0.005, -0.2, 0.2, hint="Meters added to the torso center of mass, up."),
+    _span(("randomization", "delay_lags"), "randomization", "Body", "Command delay", _COMMAND_DELAY_LAGS, 1, 0, 20, whole=True, hint="Physics steps the motor command is late. Each step is 5 ms."),
+    _note(
+      "randomization", "Pushes", "Sampling",
+      "A push replaces the torso velocity for one instant, every 1 to 3 seconds. The first number is the minimum and the second is the maximum.",
+    ),
+    _switch(("randomization", "push_enabled"), "randomization", "Pushes", "Push robot", True),
+  ]
+  push_hints = {
+    "x": "Forward speed, m/s.",
+    "y": "Sideways speed, m/s.",
+    "z": "Upward speed, m/s.",
+    "roll": "Roll rate, rad/s.",
+    "pitch": "Pitch rate, rad/s.",
+    "yaw": "Yaw rate, rad/s.",
+  }
+  for axis, pair in _PUSH.items():
+    fields.append(_span(
+      ("randomization", f"push_{axis}"), "randomization", "Pushes",
+      f"Push {axis}", pair, 0.05, -2, 2, hint=push_hints[axis],
+    ))
+  return fields
+
+
+def _terrain_fields() -> list[Field]:
+  """Which columns exist, and the numbers that shape them."""
+  fields = []
+  for name, label in _COLUMNS:
+    fields.append(_switch(("terrain", "columns", name), "terrain", "Columns", label, True))
+  fields.extend((
+    Field(
+      path=("terrain", "bump_radii"), tab="terrain", group="Shape", label="Bump heights",
+      kind="float_list", default=list(TEACHER_BUMP_HEIGHT_R), low=0, high=6, step=0.05,
+      count_min=10, count_max=10, hint="Bump height in wheel radii. Ten values, from the easiest row to the hardest.",
+    ),
+    _span(("terrain", "wave_amplitude"), "terrain", "Shape", "Wave amplitude", _WAVE_AMPLITUDE, 0.01, 0, 1, hint="Meters, from the easiest row to the hardest."),
+    _span(("terrain", "stair_height"), "terrain", "Shape", "Stair height", _ROUGH_TRAIN_STAIR_HEIGHT, 0.01, 0, 0.5, hint="Step height in meters, easiest row to hardest."),
+    _num(("terrain", "cube_height_scale"), "terrain", "Shape", "Cube height scale", _CUBE_FIELD_HEIGHT_SCALE, 0.05, 0, 2, "Fraction of the stock cube-field height on the hardest row."),
+    _whole_num(("terrain", "num_rows"), "terrain", "Shape", "Rows", _TEACHER_ROWS, 1, 1, 20, "Difficulty levels in each column. Row 0 is the easiest."),
+    _num(("terrain", "tile_x"), "terrain", "Shape", "Tile length", _TEACHER_TILE_SIZE[0], 0.5, 2, 20, "Meters along the direction the robot drives."),
+    _num(("terrain", "tile_y"), "terrain", "Shape", "Tile width", _TEACHER_TILE_SIZE[1], 0.5, 2, 20, "Meters across the tile."),
+  ))
+  return fields
+
+
+def _simulation_fields() -> list[Field]:
+  """Timing, servo gains, action scales, and the command ranges."""
+  return [
+    _whole_num(
+      ("simulation", "control_hz"), "simulation", "Timing", "Control rate",
+      _TEACHER_CONTROL_HZ, 1, 1, 200, "Hertz. The 5 ms physics step must divide it.",
+    ),
+    _num(("simulation", "episode_length_s"), "simulation", "Timing", "Episode length", _EPISODE_LENGTH_S, 1, 1, 120, "Seconds before a reset."),
+    _num(("simulation", "hip_stiffness"), "simulation", "Actuators", "Hip stiffness", HIP_SERVO_STIFFNESS, 10, 0, 5000, "N·m per radian of hip position error."),
+    _num(("simulation", "hip_damping"), "simulation", "Actuators", "Hip damping", HIP_SERVO_DAMPING, 1, 0, 1000, "N·m per rad/s of hip speed."),
+    _num(("simulation", "knee_position_gain"), "simulation", "Actuators", "Knee position gain", KNEE_POSE_STIFFNESS, 1, 0, 500, "N·m per radian of knee position error. Holds the sin pose."),
+    _num(("simulation", "knee_velocity_gain"), "simulation", "Actuators", "Knee velocity gain", KNEE_VELOCITY_GAIN, 1, 0, 500, "N·m per rad/s of knee speed error. Tracks tumble speed."),
+    _num(("simulation", "hip_action_scale"), "simulation", "Actuators", "Hip action scale", HIP_ACTION_SCALE, 0.01, 0.01, 20, "Radians commanded by an action of 1."),
+    _num(("simulation", "knee_action_scale"), "simulation", "Actuators", "Knee tumble scale", KNEE_VELOCITY_ACTION_SCALE, 0.1, 0.01, 100, "rad/s of shared knee spin for each unit the tumble action sits above the threshold."),
+    _num(("simulation", "wheel_action_scale"), "simulation", "Actuators", "Wheel action scale", WHEEL_ACTION_SCALE, 0.5, 0.01, 100, "rad/s commanded by an action of 1."),
+    _span(("simulation", "lin_vel_x"), "simulation", "Commands", "Forward speed", _TRAIN_LIN_VEL_X, 0.05, -20, 20, hint="Commanded forward speed, m/s."),
+    _span(("simulation", "ang_vel_z"), "simulation", "Commands", "Yaw rate", _TRAIN_ANG_VEL_Z, 0.05, -20, 20, hint="Commanded yaw rate, rad/s."),
+    _num(("simulation", "standing_fraction"), "simulation", "Commands", "Standing fraction", _TRAIN_STANDING_PROB, 0.01, 0, 1, "Chance a new command is a full stop."),
+    _num(("simulation", "heading_fraction"), "simulation", "Commands", "Heading fraction", 0.0, 0.01, 0, 1, "Unused. This teacher does not track a heading."),
+    _num(("simulation", "forward_fraction"), "simulation", "Commands", "Forward fraction", 0.0, 0.01, 0, 1, "Chance a command is forced straight ahead, at least 0.3 m/s."),
+  ]
+
+
+def _hyper_fields() -> list[Field]:
+  """Optimizer and network numbers from the privileged PPO config."""
+  algo = _PPO["algorithm"]
+  actor = _PPO["actor"]
+  return [
+    _num(("hyperparams", "learning_rate"), "hyperparams", "Optimizer", "Learning rate", algo["learning_rate"], 0.0001, 1e-6, 0.1, "Adam step size. The adaptive schedule moves it to hold the KL target."),
+    _num(("hyperparams", "entropy_coef"), "hyperparams", "Optimizer", "Entropy", algo["entropy_coef"], 0.001, 0, 0.1, "Bonus for keeping the action distribution wide."),
+    _num(("hyperparams", "clip_param"), "hyperparams", "Optimizer", "Clip", algo["clip_param"], 0.01, 0.01, 1, "PPO limits the policy ratio to 1 ± this."),
+    _num(("hyperparams", "gamma"), "hyperparams", "Optimizer", "Discount", algo["gamma"], 0.001, 0.8, 0.999, "How much a reward one step later is worth."),
+    _num(("hyperparams", "lam"), "hyperparams", "Optimizer", "GAE lambda", algo["lam"], 0.001, 0.8, 1, "Advantage smoothing. Lower is more biased and less noisy."),
+    _whole_num(("hyperparams", "epochs"), "hyperparams", "Optimizer", "Epochs", algo["num_learning_epochs"], 1, 1, 20, "Passes through the collected rollout on each update."),
+    _whole_num(("hyperparams", "minibatches"), "hyperparams", "Optimizer", "Minibatches", algo["num_mini_batches"], 1, 1, 32, "How many pieces that rollout is split into."),
+    _num(("hyperparams", "desired_kl"), "hyperparams", "Optimizer", "Desired KL", algo["desired_kl"], 0.001, 0.001, 0.1, "The adaptive learning rate aims for this policy change."),
+    _whole_num(("hyperparams", "steps_per_env"), "hyperparams", "Optimizer", "Steps per env", _PPO["num_steps_per_env"], 1, 1, 400, "Environment steps gathered before each update. This is also the curriculum clock."),
+    _whole_num(("hyperparams", "save_interval"), "hyperparams", "Optimizer", "Save interval", _PPO["save_interval"], 1, 1, 1000, "Updates between checkpoints."),
+    _note(
+      "hyperparams", "Network", "Resume",
+      "Widths and the latent size cannot resume an older checkpoint.",
+    ),
+    _num(("hyperparams", "init_std"), "hyperparams", "Network", "Initial action std", actor["distribution_cfg"]["init_std"], 0.01, 0.01, 2, "Starting standard deviation of the action Gaussian."),
+    _whole_num(("hyperparams", "latent_dim"), "hyperparams", "Network", "Latent size", actor["latent_dim"], 1, 1, 256, "Width of the vector the privileged encoder hands the actor."),
+    Field(
+      path=("hyperparams", "actor_hidden"), tab="hyperparams", group="Network",
+      label="Actor widths", kind="int_list", default=list(actor["hidden_dims"]),
+      low=8, high=2048, step=16, count_min=1, count_max=6,
+      hint="Hidden layer sizes of the policy MLP.",
+    ),
+    Field(
+      path=("hyperparams", "critic_hidden"), tab="hyperparams", group="Network",
+      label="Critic widths", kind="int_list", default=list(_PPO["critic"]["hidden_dims"]),
+      low=8, high=2048, step=16, count_min=1, count_max=6,
+      hint="Hidden layer sizes of the value MLP.",
+    ),
+    Field(
+      path=("hyperparams", "encoder_hidden"), tab="hyperparams", group="Network",
+      label="Encoder widths", kind="int_list", default=list(actor["encoder_hidden_dims"]),
+      low=8, high=2048, step=16, count_min=1, count_max=6,
+      hint="Hidden layer sizes of the privileged encoder.",
+    ),
+  ]
+
+
+def _all_fields() -> tuple[Field, ...]:
+  """Every field, in the order the page shows them."""
+  fields: list[Field] = []
+  for group in (
+    _reward_fields(),
+    _curriculum_fields(),
+    _observation_fields(),
+    _randomization_fields(),
+    _terrain_fields(),
+    _simulation_fields(),
+    _hyper_fields(),
+  ):
+    fields.extend(group)
+  return tuple(fields)
+
+
+FIELDS = _all_fields()
