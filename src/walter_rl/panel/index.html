@@ -270,6 +270,18 @@
       text-shadow: 0 0 8px var(--glow-soft);
     }
 
+    .column-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .column-head span:last-child {
+      letter-spacing: 0.08em;
+      text-align: right;
+    }
+
     .note {
       margin: 0.35rem 0 0.2rem;
       color: var(--dim);
@@ -374,6 +386,7 @@
     input[type="number"], .stepper input { width: 5.6rem; text-align: right; }
     .mini input { width: 4.2rem; }
     select { max-width: 100%; }
+    .row select { flex: 0 0 auto; min-width: 11rem; }
     .check input { accent-color: var(--select); }
 
     .slide {
@@ -705,29 +718,38 @@
     let appearanceTimer = 0;
     let applyingFold = false;
     // Knee tumble saturates at this raw action. Eight wheels make 28 pairs.
-    const TUMBLE_ACTION_CAP = 2;
     const WHEEL_PAIR_COUNT = 28;
+
+    /** Kernel widths on each side of a gaussian, enough for the tails to meet the baseline. */
+    const GAUSS_PLOT_WIDTHS = 3;
 
     /** Reward per step from the kernel in rewards.py. ``weight`` is applied here. */
     const REWARD_PLOTS = {
       track_linear_velocity: {
         title: "FORWARD TRACKING",
         xLabel: "FORWARD SPEED ERROR (m/s)",
-        domain: [-2, 2],
+        domain: (p) => gaussDomain(p.std),
         note: "weight × exp(−error² / width²)",
         sample: (x, p) => p.weight * gauss(x, p.std),
       },
       track_angular_velocity: {
         title: "YAW TRACKING",
         xLabel: "YAW RATE ERROR (rad/s)",
-        domain: [-3, 3],
+        domain: (p) => gaussDomain(p.std),
         note: "weight × exp(−error² / width²)",
         sample: (x, p) => p.weight * gauss(x, p.std),
+      },
+      combined_tracking: {
+        title: "COMBINED TRACKING",
+        xLabel: "FORWARD SPEED ERROR (m/s)",
+        domain: (p) => gaussDomain(p.lin_std),
+        note: "weight × forward kernel × yaw kernel. This curve holds yaw error at 0, so a yaw miss multiplies it by the yaw kernel",
+        sample: (x, p) => p.weight * gauss(x, p.lin_std) * gauss(0, p.ang_std),
       },
       nominal_ride_height: {
         title: "RIDE HEIGHT",
         xLabel: "TORSO CLEARANCE (m)",
-        domain: [0, 1.5],
+        domain: (p) => gaussDomain(p.std, p.target_height),
         note: "weight × exp(−(clearance − target)² / width²)",
         sample: (x, p) => p.weight * gauss(x - p.target_height, p.std),
       },
@@ -756,7 +778,7 @@
         title: "ACTION RATE",
         xLabel: "ACTION CHANGE (L2)",
         domain: [0, 2],
-        note: "weight × (change in the raw action)²",
+        note: "weight × (change in the raw action)². The tumble column is left out",
         sample: (x, p) => p.weight * x * x,
       },
       limb_torque_l2: {
@@ -794,12 +816,50 @@
         note: "weight × roll²",
         sample: (x, p) => p.weight * x * x,
       },
-      tumble_climb: {
-        title: "TUMBLE CLIMB",
+      hip_pose: {
+        title: "HIP POSE",
+        xLabel: "HIP ANGLE (rad)",
+        domain: [-1.3, 1.3],
+        note: "weight × mean of the four squared hip angles. Zero is the thigh hanging down. Also zero while tumbling on stairs or a speed bump",
+        sample: (x, p) => p.weight * x * x,
+      },
+      shin_level: {
+        title: "SHIN LEVEL",
+        xLabel: "WORLD SHIN ANGLE (rad)",
+        domain: [-Math.PI, Math.PI],
+        note: "weight × mean of asin(sin(hip + axis sign × knee))². Zero when each shin is parallel to the ground, including a half turn. Also zero while tumbling on stairs or a speed bump",
+        sample: (x, p) => {
+          const s = Math.max(-1, Math.min(1, Math.sin(x)));
+          return p.weight * Math.asin(s) ** 2;
+        },
+      },
+      climb_progress: {
+        title: "CLIMB PROGRESS",
+        xLabel: "FORWARD SPEED (m/s)",
+        domain: [0, 2],
+        note: (p) => `weight × (1 − exp(−speed / ${formatTick(p.speed)})). Ceils near the weight. Needs a positive forward command on a bump, stairs, or cubes, and a scan span of at least ${formatTick(p.min_height)} m`,
+        sample: (x, p) => p.weight * (1 - Math.exp(-Math.max(x, 0) / Math.max(Number(p.speed) || 0, 1e-6))),
+      },
+      flat_tumble: {
+        title: "FLAT TUMBLE",
         xLabel: "TUMBLE ACTION",
-        domain: [-2, 4],
-        note: (p) => `weight × min(action, ${TUMBLE_ACTION_CAP}), while command > ${formatTick(p.command_min)} m/s and speed < ${formatTick(p.stall_speed)} m/s`,
-        sample: (x, p) => p.weight * Math.min(x, TUMBLE_ACTION_CAP),
+        domain: [-4, 4],
+        note: "weight × |action| on flat, wave, and rough columns",
+        sample: (x, p) => p.weight * Math.abs(x),
+      },
+      stand_still: {
+        title: "STAND STILL",
+        xLabel: "SUM OF |ACTION|",
+        domain: [0, 10],
+        note: "weight × sum of absolute actions while linear and yaw commands are both zero",
+        sample: (x, p) => p.weight * Math.max(x, 0),
+      },
+      stuck: {
+        title: "STUCK",
+        xLabel: "FORWARD SPEED (m/s)",
+        domain: [-0.4, 0.8],
+        note: "weight when body forward speed is below 0.1 m/s and the forward command is above 0.2 m/s. Otherwise 0",
+        sample: (x, p) => (x < 0.1 ? p.weight : 0),
       },
     };
 
@@ -807,6 +867,16 @@
     function gauss(error, std) {
       const width = Math.max(Number(std) || 0, 1e-6);
       return Math.exp(-(error * error) / (width * width));
+    }
+
+    /**
+     * Window around ``center`` that shows the gaussian, not a spike on a fixed axis.
+     * A few kernel widths puts the tails on the baseline at either edge.
+     */
+    function gaussDomain(width, center) {
+      const span = GAUSS_PLOT_WIDTHS * Math.max(Number(width) || 0, 0.05);
+      const mid = Number(center) || 0;
+      return [mid - span, mid + span];
     }
 
     const $ = (id) => document.getElementById(id);
@@ -1064,6 +1134,15 @@
         renderObservations(root, fields);
         return;
       }
+      if (state.tab === "terrain") {
+        renderTerrain(root, fields);
+        return;
+      }
+      renderGrouped(root, fields);
+    }
+
+    /** Schema fields in order, with a heading each time the group changes. */
+    function renderGrouped(root, fields) {
       let group = "";
       for (const field of fields) {
         if (field.group !== group) {
@@ -1074,14 +1153,80 @@
       }
     }
 
+    /** Column switches with a forward-speed ceiling on the right, then the shape fields. */
+    function renderTerrain(root, fields) {
+      const columns = fields.filter((field) => field.group === "Columns" && field.role === "enabled");
+      if (!columns.length) {
+        renderGrouped(root, fields);
+        return;
+      }
+      root.append(columnHead());
+      for (const field of fields) {
+        if (field.group === "Columns" && field.kind === "note") root.append(renderNote(field));
+      }
+      for (const enabled of columns) {
+        const ceiling = fields.find((field) => field.role === "ceiling" && field.term === enabled.term);
+        root.append(renderColumn(enabled, ceiling));
+      }
+      let group = "";
+      for (const field of fields) {
+        if (field.group === "Columns") continue;
+        if (field.group !== group) {
+          group = field.group;
+          root.append(groupHead(group));
+        }
+        root.append(renderField(field));
+      }
+    }
+
+    /** Column title and the ceiling title that sits over the steppers. */
+    function columnHead() {
+      const node = document.createElement("p");
+      node.className = "group-label column-head";
+      const left = document.createElement("span");
+      left.textContent = "-- COLUMNS --";
+      const right = document.createElement("span");
+      right.textContent = "VELOCITY COMMAND CEILING";
+      node.append(left, right);
+      return node;
+    }
+
+    /** One terrain checkbox with its ceiling stepper on the right. */
+    function renderColumn(enabled, ceiling) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const label = document.createElement("label");
+      label.className = "check";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = Boolean(getPath(state.values, enabled.path));
+      box.addEventListener("change", () => {
+        setPath(state.values, enabled.path, box.checked);
+        changed();
+      });
+      label.append(box, document.createTextNode(" " + enabled.label.toUpperCase()));
+      row.append(label);
+      if (ceiling) {
+        row.append(stepper(ceiling, getPath(state.values, ceiling.path), (value) => {
+          setPath(state.values, ceiling.path, value);
+        }));
+      }
+      return row;
+    }
+
     /** Active terms, an add menu, then the height scan. */
     function renderObservations(root, fields) {
       for (const field of fields) {
         if (field.kind === "note") root.append(renderNote(field));
       }
       const disabled = [];
+      const placed = new Set(["Proprio", "Privileged"]);
       for (const group of ["Proprio", "Privileged"]) {
         root.append(groupHead(group));
+        for (const field of fields) {
+          if (field.group !== group || field.term || field.kind === "note") continue;
+          root.append(renderField(field));
+        }
         for (const id of termIds(fields, group)) {
           const members = fields.filter((field) => field.term === id);
           const enabled = members.find((field) => field.role === "enabled");
@@ -1095,7 +1240,7 @@
       root.append(addRow(disabled));
       let group = "";
       for (const field of fields) {
-        if (field.term || field.kind === "note") continue;
+        if (field.term || field.kind === "note" || placed.has(field.group)) continue;
         if (field.group !== group) {
           group = field.group;
           root.append(groupHead(field.group));
@@ -1192,12 +1337,30 @@
     /** Dispatch one schema field to its row. */
     function renderField(field) {
       if (field.kind === "note") return renderNote(field);
+      if (field.kind === "choice") return renderChoice(field);
       if (field.kind === "slide") return renderSlide(field);
       if (field.kind === "bool") return renderBool(field);
       if (field.kind === "range") return renderRange(field);
       if (field.kind === "knots") return renderKnots(field);
       if (field.kind === "float_list" || field.kind === "int_list") return renderList(field);
       return renderNumber(field);
+    }
+
+    /** Dropdown whose options come from the schema, not a list in this page. */
+    function renderChoice(field) {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.append(labelSpan(field.label));
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", field.label);
+      const current = String(getPath(state.values, field.path) ?? "");
+      fillSelect(select, field.options || [], current);
+      select.addEventListener("change", () => {
+        setPath(state.values, field.path, select.value);
+        changed();
+      });
+      row.append(select);
+      return withHint(row, field);
     }
 
     /** Section title drawn as a phosphor rule. */
@@ -1703,11 +1866,11 @@
       await launch("/api/eval", { checkpoint, summary: "Evaluate the teacher." });
     }
 
-    /** Spawn one robot on flat ground and drive the policy actions by hand. */
+    /** Spawn one robot on the teacher terrain and drive the policy actions by hand. */
     async function startDebug() {
       await launch("/api/debug", {
         values: state.values,
-        summary: "Debug actions on flat ground.",
+        summary: "Debug actions on the teacher terrain.",
       });
     }
 
@@ -1856,7 +2019,7 @@
 
     /** Samples of reward per step across the term's input. */
     function sampleReward(spec, params) {
-      const [start, end] = spec.domain;
+      const [start, end] = plotDomain(spec, params);
       const values = {};
       for (const [key, value] of Object.entries(params)) values[key] = Number(value);
       const count = 241;
@@ -1866,6 +2029,12 @@
         points.push({ x, y: spec.sample(x, values) });
       }
       return points;
+    }
+
+    /** Fixed input window, or one that follows the kernel width. */
+    function plotDomain(spec, params) {
+      const domain = typeof spec.domain === "function" ? spec.domain(params) : spec.domain;
+      return [Number(domain[0]), Number(domain[1])];
     }
 
     /** Draw the sampled reward, its axes, and the tick labels. */

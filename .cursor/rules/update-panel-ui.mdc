@@ -1,0 +1,35 @@
+---
+description: After a reward, curriculum, terrain, simulation, observation, randomization, or hyperparameter change, update the panel so the new setting is editable.
+alwaysApply: true
+---
+
+# Update the panel after a config change
+
+The local panel is how training settings are edited. A new or changed reward, curriculum term, terrain column, simulation parameter, observation, randomization range, or PPO hyperparameter is not done until the panel can show and apply it.
+
+Finish the env or PPO change first, then update the panel in the same task. Do not leave the code default ahead of the page.
+
+## What to touch
+
+The page renders `panel_schema()` from `FIELDS` in `src/walter_rl/panel/overlay.py`. Add the control there, in the matching builder:
+
+- Rewards: `_reward_fields` and `_apply_rewards`
+- Curriculum: `_curriculum_fields` and `_apply_curriculum`
+- Observations: `_TERMS` or `_observation_fields`, and `_apply_observations`
+- Randomization: `_randomization_fields` and `_apply_randomization`
+- Terrain: `_COLUMNS` or `_terrain_fields`, and `_apply_terrain`
+- Simulation: `_simulation_fields` and `_apply_simulation`
+- Hyperparams: `_hyper_fields` and `apply_ppo`
+
+A new tab also needs an entry in `_TABS`.
+
+`index.html` only needs a change when the control is not a field kind the schema already renders (number, span, bool, int list, note).
+
+## Check before finishing
+
+- The field default matches the code constant the env or PPO builder already uses.
+- `apply_env` or `apply_ppo` writes the overlay value onto the config, and an unknown name still raises `OverlayError`.
+- `scripts/check_panel_config.py` still passes: `uv run scripts/check_panel_config.py`. A default overlay must not change a freshly built teacher config.
+- If the tab's job changed, update the panel table in `README.md`.
+
+Skip the panel when the edit cannot be a training setting: a viewer tweak, a log path, an eval-only flag, or a bug fix that does not add or retune a term.

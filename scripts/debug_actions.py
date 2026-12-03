@@ -1,11 +1,11 @@
-"""Drive WaLTER's policy actions by hand on flat ground.
+"""Drive WaLTER's policy actions by hand on the teacher terrain.
 
 Opens the Viser viewer with one robot and an Actions folder. Each slider
-is one raw action the privileged teacher would output. Hip stiffness,
-hip damping, knee velocity gain, action scales, the control rate, and the
-reward weights come from the armed panel overlay. Command delay and reset
-randomization stay off
-so the step response is the servo.
+is one raw action the privileged teacher would output. The armed panel
+chooses the action space, hip stiffness, hip damping, knee velocity gain,
+action scales, the control rate, the reward weights, and the privileged
+height scan. Command delay and reset randomization stay off so the step
+response is the servo. The scan rays match the Observations tab.
 
 Examples:
   python scripts/debug_actions.py
@@ -21,6 +21,7 @@ from walter_rl.panel.overlay import (
   OverlayError,
   apply_debug_servos,
   apply_playback_rewards,
+  apply_privileged_scan,
   read_active,
 )
 from walter_rl.panel.paths import repo_root
@@ -41,7 +42,7 @@ _POSE_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 
 
 def main() -> None:
-  """Spawn one robot on flat ground and open the action sliders."""
+  """Spawn one robot on the teacher grid and open the action sliders."""
   env = _build_env()
   policy = manual_action_policy(env)
   try:
@@ -51,16 +52,17 @@ def main() -> None:
 
 
 def _build_env() -> ManagerBasedRlEnv:
-  """Teacher plant on a plane, with the armed gains and a fixed spawn."""
+  """Teacher plant on the speed-bump grid, with the armed gains and a fixed spawn."""
   overlay, warning = read_active(repo_root())
   if warning:
     print(warning, flush=True)
-  cfg = walter_fs_privileged_teacher_env_cfg(play=True, task="flat")
+  cfg = walter_fs_privileged_teacher_env_cfg(play=True, task="teacher")
   cfg.scene.num_envs = 1
   cfg.seed = 0
   try:
     apply_debug_servos(cfg, overlay)
     apply_playback_rewards(cfg, overlay)
+    apply_privileged_scan(cfg, overlay)
   except OverlayError as exc:
     raise SystemExit(str(exc)) from exc
   _quiet_resets(cfg)
@@ -83,13 +85,26 @@ def _report_plant(cfg) -> None:
   hip = _servo(cfg, "hip")
   knee = _servo(cfg, "knee")
   wheel = _servo(cfg, "axle")
+  scan = _privileged_scan(cfg)
+  pattern = scan.pattern
+  drawn = "drawn" if scan.debug_vis else "hidden"
   print(
-    "Flat ground, command delay off. "
+    "Teacher terrain, command delay off. "
     f"Hip KP {hip[0]:g} N·m/rad, KD {hip[1]:g} N·m·s/rad. "
     f"Knee KP {knee[0]:g} N·m/rad, KD {knee[1]:g} N·m·s/rad. "
-    f"Wheel KD {wheel[1]:g} N·m·s/rad.",
+    f"Wheel KD {wheel[1]:g} N·m·s/rad. "
+    f"Height scan {pattern.size[0]:g} by {pattern.size[1]:g} m "
+    f"at {pattern.resolution:g} m, {drawn}.",
     flush=True,
   )
+
+
+def _privileged_scan(cfg):
+  """The height scan the Observations tab just wrote onto this scene."""
+  for sensor in cfg.scene.sensors or ():
+    if sensor.name == "privileged_height_scan":
+      return sensor
+  raise SystemExit("Debug scene has no privileged height scan.")
 
 
 def _servo(cfg, token: str) -> tuple[float, float]:

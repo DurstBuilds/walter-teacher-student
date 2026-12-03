@@ -20,7 +20,7 @@ The page has three columns:
 
 1. **Tabs** on the left: Rewards, Curriculum, Observations, Randomization, Terrain, Simulation, Hyperparams.
 2. **Sub-system config** in the middle: the fields for the selected tab. Type a preset name and press Save to store that tab. Load replaces that tab from `logs/panel/presets/`.
-3. **Execution** on the right: run name, checkpoint, New run or Resume, scene, viewer, environment count, and the Play / Evaluate / Start training buttons. A reward curve plots `Train/mean_reward` while a run is going.
+3. **Execution** on the right: run name, checkpoint, New run or Resume, scene, viewer, environment count, and the Play / Evaluate / Debug actions / Start training buttons. A reward curve plots `Train/mean_reward` while a run is going.
 
 One play, train, or eval process runs at a time. Abort stops it. Student training is not available.
 
@@ -30,7 +30,7 @@ A first training launch from the page uses 1024 environments and 1000 updates, o
 
 WaLTER is a wheeled-leg platform: four hips, four continuous knees, eight driven wheels, and a waist held at zero. The package is `walter_rl` **0.1.0**.
 
-The path is a privileged teacher, then a student. The teacher is what trains today. It is a Gaussian PPO policy with an 11-D action: four hip positions, four knee sin-poses, one shared knee tumble, and two wheel velocities (all left axles, then all right axles). Clean proprioception goes into the policy MLP. A separate encoder compresses a privileged vector (body velocity, a forward height scan, wheel contact, and physics scales) to a 32-D latent and concatenates it with proprioception. The critic reads the same clean proprioception plus the raw privileged vector. A cost-of-transport penalty and the terrain-column gate follow a four-phase schedule that finishes at iteration 3000.
+The path is a privileged teacher, then a student. The teacher is what trains today. It is a Gaussian PPO policy. The default action is 11-D: four hip positions, four knee sin-poses, one shared knee tumble, and two wheel velocities (all left axles, then all right axles). The Simulation tab can select a 10-D knee-velocity controller instead. Clean proprioception goes into the policy MLP. A separate encoder compresses a privileged vector (body velocity, a forward height scan, wheel contact, and physics scales) to a 32-D latent and concatenates it with proprioception. The critic reads the same clean proprioception plus the raw privileged vector. A cost-of-transport penalty and the terrain-column gate follow a four-phase schedule that finishes at iteration 3000.
 
 The student is the next stage: a policy trained against a selected teacher checkpoint. `scripts/train.py` does not train it yet, and the panel has no student launch.
 
@@ -51,16 +51,16 @@ How an MJCF file becomes a joint torque is in [`SIMULATION.md`](SIMULATION.md). 
 uv run scripts/panel.py
 ```
 
-The panel writes the armed settings to `logs/panel/active.json` and passes that file to `scripts/train.py --config`. Editing a field and starting training is enough. The code defaults in section 4 apply when that file is absent. Each new run copies the overlay to `overlay.json` and a shape fingerprint to `layout.json` in the run folder. Play and course clips load `overlay.json` so the robot matches the checkpoint. Resume refuses a checkpoint whose observation layout or network widths differ from the armed overlay.
+The panel writes the armed settings to `logs/panel/active.json` and passes that file to `scripts/train.py --config`. Editing a field and starting training is enough. The code defaults in section 4 apply when that file is absent. Each new run copies the overlay to `overlay.json` and a shape fingerprint to `layout.json` in the run folder. Play and course clips load `overlay.json` so the robot matches the checkpoint. Playback reads the action space from that checkpoint and installs it before the actor loads. An older `layout.json` with no `action_space` is the 11-D controller. The armed panel does not replace a checkpoint's scheme. Resume refuses a checkpoint whose observation layout, action space, or network widths differ from the armed overlay.
 
 | Control | What it does |
 | --- | --- |
-| Rewards | Reward and penalty weights, the kernel widths on tracking and ride height, and the tumble-climb command and stall speeds. Each weight has a plot of that term’s reward per step. Cost of transport stays on the Curriculum tab. |
+| Rewards | Reward and penalty weights, the kernel widths on forward, yaw, and combined tracking, ride height, and climb progress, and the climb-progress scan height. Each weight has a plot of that term’s reward per step. Cost of transport stays on the Curriculum tab. |
 | Curriculum | Cost-of-transport knots, terrain and speed-bump column unlock iterations, promote distance, and demote fraction. |
-| Observations | Which proprio and privileged terms are on, their history, and the height-scan size. Turning a term off, or changing history, the scan, or the control rate, changes the network shape. |
+| Observations | Which proprio and privileged terms are on, their history, and the height-scan length, width, and resolution. Actor input chooses a latent privileged encoder or raw privileged observations on the actor. The critic always sees the raw privileged vector. Turning a term off, or changing history, the scan, the actor input, or the control rate, changes the network shape. |
 | Randomization | Master switch, then friction, mass, effort, center of mass, command delay, and push ranges. |
-| Terrain | Which of the eight columns are in the grid, bump heights in wheel radii, wave and stair ranges, rows, and tile size. |
-| Simulation | Control rate, episode length, hip and knee gains, action scales, and the forward and yaw command ranges. |
+| Terrain | Which of the eight columns are in the grid, a forward-speed ceiling in m/s on each column, bump heights in wheel radii, wave and stair ranges, rows, and tile size. |
+| Simulation | Action space (11-D sin pose plus tumble, or 10-D knee velocity), control rate, episode length, hip and knee gains, action scales, the forward and yaw command ranges, and the standing and standing-yaw fractions. |
 | Hyperparams | Learning rate, entropy, clip, discount, GAE lambda, epochs, minibatches, steps per environment, save interval, and network widths. |
 | Preset name | Saves or loads the current tab only. Names are letters, numbers, `_`, and `-`. |
 | Run name | Suffix after today's date, as in `2026-11-20_name`. Blank uses `YYYY-MM-DD_HH-MM-SS`. |
@@ -76,6 +76,7 @@ The panel writes the armed settings to `logs/panel/active.json` and passes that 
 | Start training | Privileged teacher. The page sends `role: teacher`. |
 | Play | `scripts/play.py` on the selected checkpoint and scene. |
 | Evaluate | Headless `scripts/eval_teacher.py` on the selected checkpoint (16 environments, 4 episodes). |
+| Debug actions | One robot on the teacher grid. Sliders drive the raw actions of the armed action space. Command delay and reset randomization stay off. |
 | Abort | Stops the current child. |
 
 `logs/panel/launch.json` remembers the last environment count, update count, processor, and run suffix.
@@ -144,8 +145,8 @@ The panel starts that TensorBoard for you.
 | --- | --- | --- |
 | `--num-envs` | `8` | Parallel environments. The panel default is 1024. |
 | `--max-iterations` | `2` | PPO updates. On `--resume`, this is the number of additional updates. The panel default is 1000. |
-| `--lin-vel-x-min` / `--lin-vel-x-max` | `-1` / `1` | Forward command bounds, m/s, used when `--config` is omitted. Cube-root sampling (`power = 1/3`) on that span. |
-| `--ang-vel-z-min` / `--ang-vel-z-max` | `-1` / `1` | Yaw command bounds, rad/s, used when `--config` is omitted. 25% of resamples are still zero, and 15% are a full stop. |
+| `--lin-vel-x-min` / `--lin-vel-x-max` | `-1` / `1` | Forward command bounds, m/s, used when `--config` is omitted. Samples are uniform on that span. |
+| `--ang-vel-z-min` / `--ang-vel-z-max` | `-1` / `1` | Yaw command bounds, rad/s, used when `--config` is omitted. 25% of moving resamples are still zero yaw. 15% of resamples have zero linear speed, and half of those keep a yaw rate. |
 | `--device` | GPU if present | `cuda:0` or `cpu`. |
 | `--log-root` | `logs/rsl_rl` | Directory for new runs. |
 | `--resume` | none | Checkpoint file. Weights, optimizer, and the iteration counter are restored. Resume also writes the schedule for that iteration. A default layout may restore a legacy height scan via `apply_checkpoint_height_scan`. A custom layout must match `layout.json` beside the checkpoint. |
@@ -211,7 +212,7 @@ PPO settings live in `src/walter_rl/rl/ppo.py`. The teacher uses 50 steps per en
 
 `walter_fs_privileged_teacher_env_cfg` builds the scene. Physics is 5 ms with decimation 4, so the policy runs at 50 Hz. The waist is held at zero by a joint equality.
 
-Actions, in order:
+Actions, in order. This table is the default 11-D controller:
 
 | Slice | Command |
 | --- | --- |
@@ -220,11 +221,19 @@ Actions, in order:
 | `[8]` | Knee tumble. Above a raw action of 2, every knee spins at `(raw - 2) * 6` rad/s and the sin pose is ignored. When the action falls through 2, each knee keeps turning forward at 3 rad/s until `hip + knee` crosses that knee's commanded angle or that angle plus 180°, then the sin pose returns. Knee damping is 40 N·m·s/rad. |
 | `[9:11]` | Wheel velocity, one command for the four left axles and one for the four right. Scale is 30 rad/s per unit action. Locked bump tiles write a zero velocity target. |
 
-The actor group `proprio` and the critic group `proprio_clean` are the same clean terms. `privileged` is clean as well:
+The Simulation tab can select a 10-D controller instead of that default. It keeps the same hips and the same side-coupled wheels, and it drops the sin pose and the tumble action:
+
+| Slice | Command |
+| --- | --- |
+| `[0:4]` | Hip position, same scale and position PD as the 11-D controller. |
+| `[4:8]` | Knee angular velocity in the joint frame, with no axis flip. Action 1 commands 6 rad/s. Knee stiffness is 0 so the position loop does not fight the velocity target. Knee damping stays 40 N·m·s/rad. |
+| `[8:10]` | Wheel velocity, the same two side-coupled commands. Scale is 30 rad/s per unit action. |
+
+The actor and the critic both read the clean group `proprio`. `privileged` is clean as well:
 
 | Group | Terms |
 | --- | --- |
-| `proprio` / `proprio_clean` | twist command, projected gravity, IMU gyro, hip position, knee sin/cos, hip/knee/wheel joint velocity, motor torque divided by rated torque, last action. Joint position is off unless the panel turns it on. Gyro, joint velocity, torque, and last action each keep a 0.4 s history (21 samples at 50 Hz, oldest first). |
+| `proprio` | twist command, projected gravity, IMU gyro, hip position, knee sin/cos, hip/knee/wheel joint velocity, motor torque divided by rated torque, last action. Joint position is off unless the panel turns it on. Gyro, joint velocity, torque, and last action each keep a 0.4 s history (21 samples at 50 Hz, oldest first). |
 | `privileged` | body linear velocity, forward height scan, eight wheel-ground contact flags, eight contact forces divided by `101.46 * 9.81` N, and a 6-D physics vector (friction, mass scale, COM x/y/z, effort scale) |
 
 The height scan is yaw-aligned on `back_torso`, 1.3 m by 0.6 m at 0.05 m spacing. The front ray is 0.5 m past the nose. Heights are clipped to ±1 m. An older checkpoint that expects the 1.0 m by 0.6 m grid is swapped in by `apply_checkpoint_height_scan` when the overlay still has the default layout.
@@ -235,6 +244,7 @@ Reward weights:
 | --- | --- |
 | Forward tracking | `2.0` |
 | Yaw tracking | `1.5` |
+| Combined tracking | `2.0` |
 | Nominal ride height | `0.2` |
 | Upright | `-1.0` |
 | Wheel contact | `1.5` |
@@ -247,12 +257,22 @@ Reward weights:
 | Wheel slip while in contact | `-0.5` |
 | Body roll | `-2.0` |
 | Tumble climb | `0.15` |
+| Climb progress | `2.0` |
+| Hip pose | `-0.5` |
+| Shin level | `-0.1` |
+| Flat tumble | `-0.5` |
+| Stand still | `-0.1` |
+| Stuck | `-10.0` |
 
-Upright is `1 + g_z` on the torso: `0` when level, `1` on its side, and `2` inverted. Wheel contact is the fraction of the eight wheels on the ground. Torso contact is `min(1, (F / 25 N)²)`. Tumble climb returns the raw tumble action, capped at 2, when the column is stairs or a speed bump, the forward command is above 0.2 m/s, and body forward speed is below 0.15 m/s. Every other state returns 0.
+Combined tracking returns the product of the forward and yaw kernels, so a miss on either command drives the bonus toward zero. A stopped body under a forward command with a matched yaw rate stays near zero. A correct standstill, both commands zero and the body stopped, returns 1 before the weight. The two widths match the forward and yaw kernels.
+
+Upright is `1 + g_z` on the torso: `0` when level, `1` on its side, and `2` inverted. Wheel contact is the fraction of the eight wheels on the ground. Torso contact is `min(1, (F / 25 N)²)`. Tumble climb returns the raw tumble action, capped at 2, when the column is stairs or a speed bump, the forward command is above 0.2 m/s, and body forward speed is below 0.15 m/s. Every other state returns 0. With no knee tumble term, including the 10-D controller, the term stays registered and returns 0. Climb progress returns ``1 - exp(-x / 0.4)`` while the knees are spinning or coasting on a speed bump, stairs, or the cube field, the forward command is positive, and the privileged height scan contains a surface at least one wheel radius (0.11 m) above its lowest hit. The term is about 0.6 at 0.4 m/s and ceilings just under 1, so tumbling faster than about 1 m/s adds almost nothing. The weight scales that ceiling. ``x`` is ground speed along the current body heading, with backward motion and vertical speed left out, and a yaw command rotates that heading. Near vertical the heading is dropped and the term is 0. Flat, waves, rough, a shorter object, a missing scan, and a missing tumble action all return 0. Hip pose is the mean squared hip angle from the thigh-down T-pose. It stays on during a spin on flat, wave, and rough ground, and it is 0 only on stairs or a speed bump while the 11-D tumble action is above 2. The 10-D controller keeps the penalty. Shin level is the mean squared tilt of `hip + axis_sign * knee` from horizontal. The tilt is `asin` of the sine of that angle, so it is 0 when the shin is parallel to the ground and peaks at a vertical shin. A half turn swaps the wheels and stays at 0. Front-left and back-right knees use `axis_sign` −1. A knee that cancels its hip leaves the shin horizontal at any hip angle. The same climb-only tumble exemption applies, and the 10-D controller keeps the penalty. Action rate is the sum of squared changes in the raw action, leaving out the tumble column. The 10-D controller has no tumble column, so every action counts. Flat tumble returns the absolute tumble action on the flat, wave, and rough columns. Stairs, speed bumps, the cube field, a missing terrain grid, and a missing tumble action return 0. Stand still returns the sum of absolute raw actions while the linear and yaw commands are both zero. A yaw-in-place command returns 0. Stuck returns 1 when the forward command is above 0.2 m/s and body-frame forward speed is below 0.1 m/s, including when the body is moving backward, and 0 otherwise.
 
 `mechanical_power`, `cost_of_transport_metric`, `hip_inward`, and `body_roll_l2` are also logged as metrics. The first two are not added into the return. Cost of transport is `P_mech / (m g max(||v_cmd_xy||, 0.1))`.
 
 Phase A overwrites each environment's terrain column with flat or wave and restores the assigned column once, at iteration 300. Bump and stair spawns are yawed along tile +x so the robot meets the features head-on.
+
+Each column has a forward-command ceiling. The default is 1 m/s, the same as the forward range, so it does not change the draw. A lower ceiling keeps that column's samples inside ±that speed, still uniform on the cut window. Yaw is not capped. A column change between resamples clamps the live forward command on the next step.
 
 ### Environment variables
 
@@ -275,6 +295,9 @@ walter-teacher-student/
 │   ├── panel.py
 │   ├── eval_teacher.py
 │   ├── eval_course.py
+│   ├── debug_actions.py
+│   ├── bench_teacher.py
+│   ├── print_action_std.py
 │   ├── diagnose_train.py
 │   ├── check_teacher_schedule.py
 │   ├── check_panel_config.py
@@ -308,7 +331,9 @@ walter-teacher-student/
 │   │   │   ├── curriculums.py
 │   │   │   ├── rewards.py
 │   │   │   └── observations.py
-│   │   └── config/walter_fs/env_cfgs.py
+│   │   └── config/walter_fs/
+│   │       ├── action_spaces.py
+│   │       └── env_cfgs.py
 │   └── viewer/
 ├── logs/rsl_rl/          # PPO checkpoints and TensorBoard (gitignored)
 ├── logs/panel/           # armed overlay, launch memory, presets (gitignored)
@@ -318,13 +343,16 @@ walter-teacher-student/
 `.venv/` is the local uv environment and is omitted above.
 
 - **`scripts/train.py`** — Privileged PPO. Applies `--config` when given. Hooks course clips every 500 iterations. Writes `overlay.json` and `layout.json` into the run folder.
-- **`scripts/play.py`** — Privileged checkpoint on a chosen scene. Restores the run overlay when `overlay.json` is present.
+- **`scripts/play.py`** — Privileged checkpoint on a chosen scene. Restores the run overlay when `overlay.json` is present, and installs that checkpoint's action space before the actor loads.
 - **`scripts/eval_teacher.py`** — Headless roll. Prints flat tracking, bump crossings, knee speed, and rollovers.
 - **`scripts/eval_course.py`** — Records a short `course` clip.
+- **`scripts/debug_actions.py`** — One robot on the teacher grid. Sliders drive the armed action space. The panel Debug actions button launches it.
+- **`scripts/bench_teacher.py`** — Seeded rollout fingerprint, step timing, and an in-process parity check of the teacher step.
+- **`scripts/print_action_std.py`** — Prints the Gaussian standard deviation of each action from a privileged-teacher checkpoint.
 - **`scripts/panel.py`** — Browser panel on port 8765, plus TensorBoard on port 6006. One child process at a time.
 - **`scripts/diagnose_train.py`** — One-step profile of contacts, sensors, and the train-step split.
 - **`scripts/check_teacher_schedule.py`** — Asserts the cost-of-transport knots `(0, 0)`, `(1500, 0.1)`, `(3000, 0.25)` and a sample of the fallback speed-bump heights.
-- **`scripts/check_panel_config.py`** — Asserts the overlay defaults match the builders, and that one edit does not leak into another field.
+- **`scripts/check_panel_config.py`** — Asserts the overlay defaults match the builders, that one edit does not leak into another field, and that the 10-D action space installs knee velocity without moving a reward.
 - **`scripts/check_knee_velocity.py`** — Smoke test that a knee can spin continuously on a round speed bump while wheels are velocity-locked.
 - **`src/walter_rl/panel/overlay.py`** — Field schema, preset files, and the function that writes an overlay onto a fresh teacher config.
 - **`src/walter_rl/panel/jobs.py`** — Single job supervisor and the reward series shown on the page.
@@ -334,6 +362,7 @@ walter-teacher-student/
 - **`src/walter_rl/tasks/velocity/mdp/teacher_schedule.py`** — Phase bounds, `cot_weight`, and `terrain_columns_unlocked`. `STEPS_PER_ITER` is 50.
 - **`src/walter_rl/tasks/velocity/mdp/knee_actions.py`** — Knee sin pose and the shared tumble speed.
 - **`src/walter_rl/tasks/velocity/mdp/wheel_lock.py`** — Left and right wheel commands broadcast to the eight axles.
+- **`src/walter_rl/tasks/velocity/config/walter_fs/action_spaces.py`** — Named teacher action spaces. `sin_tumble` is the 11-D default. `knee_velocity` is the 10-D knee-velocity controller.
 - **`src/walter_rl/tasks/velocity/config/walter_fs/env_cfgs.py`** — `walter_fs_privileged_teacher_env_cfg`, plus the scene, reward, and observation builders it uses.
 - **`src/walter_rl/assets/walter_fs/waist.py`** — Waist equality and the hip servo used by the teacher plant.
 - **`src/walter_rl/assets/`** — MJCF and CubeMars motor models. Motor curves are in [`src/walter_rl/assets/motor_models/README.md`](src/walter_rl/assets/motor_models/README.md).
@@ -341,7 +370,7 @@ walter-teacher-student/
 
 ## 6. Developer notes
 
-The privileged teacher starts from the rough velocity scene, then replaces terrain, sensors, observations, rewards, events, curriculum, and the knee and wheel actions. `OnPolicyRunner` builds `PrivilegedTeacherModel` from the actor class string `walter_rl.rl.privileged_actor:PrivilegedTeacherModel`. Observation groups are `actor: [proprio, privileged]` and `critic: [proprio_clean, privileged]`.
+The privileged teacher starts from the rough velocity scene, then replaces terrain, sensors, observations, rewards, events, curriculum, and the knee and wheel actions. `OnPolicyRunner` builds `PrivilegedTeacherModel` from the actor class string `walter_rl.rl.privileged_actor:PrivilegedTeacherModel`. Observation groups are `actor: [proprio, privileged]` and `critic: [proprio, privileged]`.
 
 A short check and a short train:
 

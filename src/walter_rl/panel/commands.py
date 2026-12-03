@@ -81,7 +81,7 @@ def train_command(root: Path, body: dict) -> list[str]:
 
 
 def debug_command(root: Path, _body: dict) -> list[str]:
-  """Return the argv for the flat-ground manual action viewer."""
+  """Return the argv for the teacher-terrain manual action viewer."""
   return [sys.executable, str(root / "scripts" / "debug_actions.py")]
 
 

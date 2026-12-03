@@ -31,6 +31,13 @@ from walter_rl.assets.walter_fs.walter_constants import (
   WHEEL_ACTION_SCALE,
 )
 from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
+from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
+  ACTION_SPACES,
+  DEFAULT_ACTION_SPACE,
+  install_action_space,
+  knee_stiffness,
+  write_knee_servo,
+)
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _ACTUATED_JOINTS,
   _COMMAND_DELAY_LAGS,
@@ -52,19 +59,27 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _TEACHER_TILE_SIZE,
   _TRAIN_ANG_VEL_Z,
   _TRAIN_LIN_VEL_X,
+  _VELOCITY_COMMAND_CEILING_M_S,
   _TRAIN_STANDING_PROB,
+  _TRAIN_STANDING_YAW_FRACTION,
   _WAIST_FROM_ROOT_X,
   TEACHER_ACTION_RATE_WEIGHT,
   TEACHER_BODY_ROLL_WEIGHT,
   TEACHER_BUMP_HEIGHT_R,
+  TEACHER_CLIMB_PROGRESS_WEIGHT,
+  TEACHER_COMBINED_TRACK_WEIGHT,
+  TEACHER_FLAT_TUMBLE_WEIGHT,
   TEACHER_FORWARD_TRACK_WEIGHT,
+  TEACHER_HIP_POSE_WEIGHT,
   TEACHER_LIMB_TORQUE_WEIGHT,
   TEACHER_RIDE_HEIGHT_WEIGHT,
   TEACHER_ROLL_PITCH_WEIGHT,
+  TEACHER_SHIN_LEVEL_WEIGHT,
   TEACHER_SLIP_WEIGHT,
+  TEACHER_STAND_STILL_WEIGHT,
+  TEACHER_STUCK_WEIGHT,
   TEACHER_TORSO_CONTACT_FORCE_REF_N,
   TEACHER_TORSO_CONTACT_WEIGHT,
-  TEACHER_TUMBLE_CLIMB_WEIGHT,
   TEACHER_UPRIGHT_WEIGHT,
   TEACHER_WHEEL_COLLISION_WEIGHT,
   TEACHER_WHEEL_CONTACT_WEIGHT,
@@ -72,8 +87,8 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
 )
 from walter_rl.tasks.velocity.mdp import finite_joint_pos_rel
 from walter_rl.tasks.velocity.mdp.rewards import (
-  TUMBLE_CLIMB_COMMAND_MIN,
-  TUMBLE_CLIMB_STALL_SPEED,
+  CLIMB_PROGRESS_MIN_HEIGHT,
+  CLIMB_PROGRESS_SPEED,
 )
 from walter_rl.tasks.velocity.mdp.teacher_schedule import (
   DEFAULT_KNOTS,
@@ -96,6 +111,20 @@ _LAUNCH_UPDATES = 1000
 _PRESET_DIR = "presets"
 _LAYOUT_NAME = "layout.json"
 _OVERLAY_NAME = "overlay.json"
+_PRIVILEGED_ACTOR_LATENT = "latent"
+_PRIVILEGED_ACTOR_RAW = "raw"
+_ACTOR_INPUTS = (
+  (_PRIVILEGED_ACTOR_LATENT, "Latent"),
+  (_PRIVILEGED_ACTOR_RAW, "Raw"),
+)
+_LATENT_ACTOR_CLASS = "walter_rl.rl.privileged_actor:PrivilegedTeacherModel"
+_RAW_ACTOR_CLASS = "MLPModel"
+_ENCODER_ACTOR_KEYS = (
+  "latent_dim",
+  "encoder_hidden_dims",
+  "proprio_group",
+  "privileged_group",
+)
 _EXPERIMENT = Path("logs/rsl_rl/walter_fs_privileged_teacher")
 _MISSING = object()
 _RIDE_STD = 0.05
@@ -191,6 +220,7 @@ class Field:
   count_min: int = 0
   count_max: int = 0
   whole: bool = False
+  options: tuple[tuple[str, str], ...] = ()
 
 
 def default_overlay() -> dict:
@@ -246,6 +276,10 @@ def panel_schema() -> dict:
       item["countMax"] = field.count_max
     if field.whole:
       item["whole"] = True
+    if field.options:
+      item["options"] = [
+        {"id": option_id, "label": label} for option_id, label in field.options
+      ]
     fields.append(item)
   return {"tabs": [{"id": tab_id, "label": label} for tab_id, label in _TABS], "fields": fields}
 
@@ -280,24 +314,20 @@ def apply_playback_rewards(cfg, overlay: dict) -> None:
 
 
 def apply_debug_servos(cfg, overlay: dict) -> None:
-  """Write panel servo gains, action scales, and the control rate.
+  """Write the armed action space, servo gains, action scales, and control rate.
 
   Command delay is cleared. Terrain and reset randomization stay as built.
   """
-  patched = {"randomization": {"enabled": False}, "simulation": overlay["simulation"]}
-  _apply_actuators(cfg, patched)
   sim = overlay["simulation"]
+  install_action_space(cfg, str(sim["action_space"]))
+  patched = {"randomization": {"enabled": False}, "simulation": sim}
+  _apply_actuators(cfg, patched)
   _apply_control_rate(cfg, int(sim["control_hz"]))
-  cfg.actions["hip_pos"].scale = float(sim["hip_action_scale"])
-  if "knee_tumble" in cfg.actions:
-    cfg.actions["knee_tumble"].scale = float(sim["knee_action_scale"])
-  else:
-    cfg.actions["knee_pos"].scale = float(sim["knee_action_scale"])
-  cfg.actions["wheel_vel"].scale = float(sim["wheel_action_scale"])
+  _apply_action_scales(cfg, sim)
 
 
 def apply_ppo(agent_cfg: dict, overlay: dict) -> None:
-  """Write the hyperparameter tab onto an rsl-rl runner config."""
+  """Write the hyperparameter tab and the privileged actor input onto a runner config."""
   hyper = overlay["hyperparams"]
   algo = agent_cfg["algorithm"]
   algo["learning_rate"] = float(hyper["learning_rate"])
@@ -315,13 +345,16 @@ def apply_ppo(agent_cfg: dict, overlay: dict) -> None:
   agent_cfg["actor"]["encoder_hidden_dims"] = [int(value) for value in hyper["encoder_hidden"]]
   agent_cfg["actor"]["latent_dim"] = int(hyper["latent_dim"])
   agent_cfg["actor"]["distribution_cfg"]["init_std"] = float(hyper["init_std"])
+  _apply_privileged_actor(agent_cfg, overlay["observations"]["privileged_actor"])
 
 
 def layout_fingerprint(overlay: dict) -> dict:
   """Shape-sensitive settings. Reward weights are not included.
 
   History is stored in seconds. The control rate is included because it
-  changes how many samples that window becomes.
+  changes how many samples that window becomes. ``action_space`` is the
+  scheme id. A saved fingerprint that omits it is the 11-D controller.
+  A fingerprint that omits ``privileged_actor`` is the latent encoder.
   """
   obs = overlay["observations"]
   terms = []
@@ -338,6 +371,7 @@ def layout_fingerprint(overlay: dict) -> dict:
   hyper = overlay["hyperparams"]
   return {
     "terms": terms,
+    "privileged_actor": str(obs["privileged_actor"]),
     "scan_length": _round(obs["scan_length"]),
     "scan_width": _round(obs["scan_width"]),
     "scan_resolution": _round(obs["scan_resolution"]),
@@ -346,6 +380,7 @@ def layout_fingerprint(overlay: dict) -> dict:
     "critic_hidden": [int(value) for value in hyper["critic_hidden"]],
     "encoder_hidden": [int(value) for value in hyper["encoder_hidden"]],
     "latent_dim": int(hyper["latent_dim"]),
+    "action_space": str(overlay["simulation"]["action_space"]),
   }
 
 
@@ -362,6 +397,7 @@ def assert_resume_layout(checkpoint: Path, overlay: dict) -> None:
     saved = _read_json(saved_path, "Could not read the checkpoint layout.")
   else:
     saved = layout_fingerprint(default_overlay())
+  saved = _with_privileged_actor(_with_action_space(saved))
   if saved != current:
     raise OverlayError(
       "This checkpoint was trained with a different observation layout or "
@@ -400,12 +436,22 @@ def overlay_for_checkpoint(checkpoint: Path) -> dict | None:
 
 
 def apply_policy_shape(cfg, overlay: dict) -> None:
-  """Match actor inputs to ``overlay``. Rewards and terrain stay as built.
+  """Match the actor to ``overlay``. Rewards and terrain stay as built.
 
-  Playback clears the curriculum, so this only sets the control rate and the
-  observation vector those inputs depend on.
+  Installs that checkpoint's action space, its hip, knee, and wheel scales,
+  and the knee servo before observations are rebuilt. Playback clears the
+  curriculum, so the control rate and the observation vector are the other
+  inputs this sets. The armed panel does not override a checkpoint's scheme.
   """
-  _apply_control_rate(cfg, int(overlay["simulation"]["control_hz"]))
+  sim = overlay["simulation"]
+  _apply_control_rate(cfg, int(sim["control_hz"]))
+  install_action_space(cfg, str(sim["action_space"]))
+  _apply_action_scales(cfg, sim)
+  write_knee_servo(
+    cfg,
+    knee_stiffness(str(sim["action_space"]), float(sim["knee_position_gain"])),
+    float(sim["knee_velocity_gain"]),
+  )
   _apply_observations(cfg, overlay)
 
 
@@ -415,6 +461,8 @@ def install_checkpoint_policy(cfg, agent_cfg: dict, checkpoint: Path) -> None:
   A run without a saved layout keeps the code defaults. The legacy height
   scan is still swapped in for those checkpoints. A panel run keeps the
   observation terms it was trained with, including ones the code leaves off.
+  The action space, its three scales, and the knee servo come from that
+  checkpoint, not from the armed panel.
   """
   from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
     apply_checkpoint_height_scan,
@@ -609,7 +657,10 @@ def _apply_rewards(cfg, rewards: dict) -> None:
       raise OverlayError(f"Unknown reward '{name}'.")
     if "weight" in spec:
       term.weight = float(spec["weight"])
-    for key in ("std", "target_height", "force_ref", "command_min", "stall_speed"):
+    for key in (
+      "std", "lin_std", "ang_std", "target_height", "force_ref",
+      "speed", "min_height",
+    ):
       if key in spec:
         term.params[key] = float(spec[key])
 
@@ -682,6 +733,15 @@ def _apply_terrain(cfg, terrain: dict) -> None:
   generator.num_rows = int(terrain["num_rows"])
   generator.size = (float(terrain["tile_x"]), float(terrain["tile_y"]))
   _retune_columns(kept, terrain)
+  _apply_velocity_ceilings(cfg, terrain, kept)
+
+
+def _apply_velocity_ceilings(cfg, terrain: dict, kept: dict) -> None:
+  """Write each remaining column's forward-speed ceiling onto the twist command."""
+  ceilings = terrain["velocity_ceiling"]
+  cfg.commands["twist"].lin_vel_x_ceiling = {
+    name: float(ceilings[name]) for name in kept if name in ceilings
+  }
 
 
 def _retune_columns(subs: dict, terrain: dict) -> None:
@@ -712,16 +772,34 @@ def _apply_simulation(cfg, sim: dict) -> None:
   twist.ranges.lin_vel_x = _pair(sim["lin_vel_x"])
   twist.ranges.ang_vel_z = _pair(sim["ang_vel_z"])
   twist.rel_standing_envs = float(sim["standing_fraction"])
+  twist.standing_yaw_fraction = float(sim["standing_yaw_fraction"])
   twist.rel_heading_envs = float(sim["heading_fraction"])
   twist.rel_forward_envs = float(sim["forward_fraction"])
   cfg.episode_length_s = float(sim["episode_length_s"])
   _apply_control_rate(cfg, int(sim["control_hz"]))
+  install_action_space(cfg, str(sim["action_space"]))
+  _apply_action_scales(cfg, sim)
+
+
+def _apply_action_scales(cfg, sim: dict) -> None:
+  """Hip scale on ``hip_pos``, wheel scale on ``wheel_vel``, knee scale on the live term.
+
+  The knee scale is the tumble excess when ``knee_tumble`` exists, and the
+  per-knee velocity command otherwise.
+  """
   cfg.actions["hip_pos"].scale = float(sim["hip_action_scale"])
-  if "knee_tumble" in cfg.actions:
-    cfg.actions["knee_tumble"].scale = float(sim["knee_action_scale"])
-  else:
-    cfg.actions["knee_pos"].scale = float(sim["knee_action_scale"])
+  _apply_knee_scale(cfg, float(sim["knee_action_scale"]))
   cfg.actions["wheel_vel"].scale = float(sim["wheel_action_scale"])
+
+
+def _apply_knee_scale(cfg, scale: float) -> None:
+  """Write the knee action scale onto tumble, or onto ``knee_vel`` when tumble is absent."""
+  if "knee_tumble" in cfg.actions:
+    cfg.actions["knee_tumble"].scale = scale
+    return
+  if "knee_vel" not in cfg.actions:
+    raise OverlayError("This action space has no knee scale term.")
+  cfg.actions["knee_vel"].scale = scale
 
 
 def _apply_control_rate(cfg, hz: int) -> None:
@@ -754,7 +832,9 @@ def _apply_actuators(cfg, overlay: dict) -> None:
       changes["stiffness"] = float(sim["hip_stiffness"])
       changes["damping"] = float(sim["hip_damping"])
     if _name_ends(names, "_knee"):
-      changes["stiffness"] = float(sim["knee_position_gain"])
+      changes["stiffness"] = knee_stiffness(
+        str(sim["action_space"]), float(sim["knee_position_gain"])
+      )
       changes["damping"] = float(sim["knee_velocity_gain"])
     updated.append(replace(actuator, **changes))
   robot.articulation.actuators = tuple(updated)
@@ -763,9 +843,8 @@ def _apply_actuators(cfg, overlay: dict) -> None:
 def _apply_observations(cfg, overlay: dict) -> None:
   """Enable terms, then set history and the height-scan grid. Proprio stays clean."""
   _apply_observation_group(cfg, overlay, "proprio", noisy=False)
-  _apply_observation_group(cfg, overlay, "proprio_clean", noisy=False)
   _apply_observation_group(cfg, overlay, "privileged", noisy=False)
-  _apply_scan(cfg, overlay["observations"])
+  apply_privileged_scan(cfg, overlay)
 
 
 def _apply_observation_group(cfg, overlay: dict, group_name: str, noisy: bool) -> None:
@@ -795,8 +874,14 @@ def _apply_observation_group(cfg, overlay: dict, group_name: str, noisy: bool) -
     raise OverlayError(f"{label} needs at least one observation.")
 
 
-def _apply_scan(cfg, obs: dict) -> None:
-  """Point the privileged scan at the overlay length, width, and resolution."""
+def apply_privileged_scan(cfg, overlay: dict) -> None:
+  """Point the privileged height scan at the armed length, width, and resolution.
+
+  The front edge stays 0.5 m past the nose, so a longer scan reaches farther
+  behind the robot. Training and the debug-actions viewer both call this.
+  Rays are drawn only while the height-scan observation is on.
+  """
+  obs = overlay["observations"]
   length = float(obs["scan_length"])
   front_x = _WAIST_FROM_ROOT_X + _FRONT_FACE_X + _TEACHER_SCAN_LOOKAHEAD_M
   sensor = _height_scan(cfg)
@@ -805,6 +890,9 @@ def _apply_scan(cfg, obs: dict) -> None:
     resolution=float(obs["scan_resolution"]),
     offset=(front_x - length / 2.0, 0.0),
   )
+  drawn = bool(obs["terms"]["height_scan"]["enabled"])
+  sensor.debug_vis = drawn
+  sensor.debug_vis_enabled = drawn
 
 
 def _joint_pos_term(*, noisy: bool, history_length: int) -> ObservationTermCfg:
@@ -909,7 +997,17 @@ def _validate(field: Field, value: object):
     return _as_number_list(value, field, whole=False)
   if field.kind == "int_list":
     return _as_number_list(value, field, whole=True)
+  if field.kind == "choice":
+    return _as_choice(value, field)
   raise OverlayError(f"Unknown field {field.label}.")
+
+
+def _as_choice(value: object, field: Field) -> str:
+  """One id from the field's option list."""
+  allowed = {option_id for option_id, _label in field.options}
+  if not isinstance(value, str) or value not in allowed:
+    raise OverlayError(f"{field.label} must be one of the listed choices.")
+  return value
 
 
 def _as_bool(value: object, label: str) -> bool:
@@ -1057,6 +1155,9 @@ def _overlay_from_layout(layout: dict) -> dict:
     if saved is not None and "history_s" in entry:
       entry["history_s"] = float(saved.get("history_s", entry["history_s"]))
   observations = overlay["observations"]
+  actor_mode = layout.get("privileged_actor")
+  if actor_mode in (_PRIVILEGED_ACTOR_LATENT, _PRIVILEGED_ACTOR_RAW):
+    observations["privileged_actor"] = actor_mode
   for key in ("scan_length", "scan_width", "scan_resolution"):
     if key in layout:
       observations[key] = float(layout[key])
@@ -1068,7 +1169,47 @@ def _overlay_from_layout(layout: dict) -> dict:
       hyper[key] = [int(value) for value in layout[key]]
   if "latent_dim" in layout:
     hyper["latent_dim"] = int(layout["latent_dim"])
+  if "action_space" in layout:
+    overlay["simulation"]["action_space"] = str(layout["action_space"])
   return overlay
+
+
+def _with_action_space(saved: object) -> object:
+  """Treat a fingerprint from before action spaces as the 11-D controller."""
+  if not isinstance(saved, dict) or "action_space" in saved:
+    return saved
+  completed = dict(saved)
+  completed["action_space"] = DEFAULT_ACTION_SPACE
+  return completed
+
+
+def _with_privileged_actor(saved: object) -> object:
+  """Treat a fingerprint from before the actor switch as the latent encoder."""
+  if not isinstance(saved, dict) or "privileged_actor" in saved:
+    return saved
+  completed = dict(saved)
+  completed["privileged_actor"] = _PRIVILEGED_ACTOR_LATENT
+  return completed
+
+
+def _apply_privileged_actor(agent_cfg: dict, mode: str) -> None:
+  """Keep the latent encoder, or hand the actor the raw privileged vector.
+
+  The critic is unchanged and still reads proprioception plus raw privileged
+  observations. Raw mode drops encoder-only keys so ``MLPModel`` can build.
+  """
+  actor = agent_cfg["actor"]
+  if mode == _PRIVILEGED_ACTOR_LATENT:
+    actor["class_name"] = _LATENT_ACTOR_CLASS
+    actor["proprio_group"] = "proprio"
+    actor["privileged_group"] = "privileged"
+    return
+  if mode == _PRIVILEGED_ACTOR_RAW:
+    actor["class_name"] = _RAW_ACTOR_CLASS
+    for key in _ENCODER_ACTOR_KEYS:
+      actor.pop(key, None)
+    return
+  raise OverlayError("Actor input must be latent or raw.")
 
 
 def _default_appearance() -> dict:
@@ -1130,11 +1271,11 @@ def _round(value: float) -> float:
   return round(float(value), 6)
 
 
-def _num(path, tab, group, label, default, step, low, high, hint=""):
+def _num(path, tab, group, label, default, step, low, high, hint="", term="", role=""):
   """One float field."""
   return Field(
     path=path, tab=tab, group=group, label=label, kind="float",
-    default=default, low=low, high=high, step=step, hint=hint,
+    default=default, low=low, high=high, step=step, hint=hint, term=term, role=role,
   )
 
 
@@ -1167,6 +1308,14 @@ def _note(tab, group, label, hint):
   return Field(path=(), tab=tab, group=group, label=label, kind="note", hint=hint)
 
 
+def _choice(path, tab, group, label, default, options, hint=""):
+  """One dropdown. ``options`` is ``(id, label)`` pairs from a registry."""
+  return Field(
+    path=path, tab=tab, group=group, label=label, kind="choice",
+    default=default, options=tuple(options), hint=hint,
+  )
+
+
 def _reward_fields() -> list[Field]:
   """Weights and the kernels already attached to those reward terms."""
   rows = (
@@ -1174,10 +1323,16 @@ def _reward_fields() -> list[Field]:
     ("track_linear_velocity", "std", "Reward weights", "Forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
     ("track_angular_velocity", "weight", "Reward weights", "Yaw tracking", TEACHER_YAW_TRACK_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("track_angular_velocity", "std", "Reward weights", "Yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
+    ("combined_tracking", "weight", "Reward weights", "Combined tracking", TEACHER_COMBINED_TRACK_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("combined_tracking", "lin_std", "Reward weights", "Combined forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
+    ("combined_tracking", "ang_std", "Reward weights", "Combined yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
     ("nominal_ride_height", "weight", "Reward weights", "Ride height", TEACHER_RIDE_HEIGHT_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("nominal_ride_height", "std", "Reward weights", "Height width", _RIDE_STD, 0.01, 0.01, 5),
     ("nominal_ride_height", "target_height", "Reward weights", "Target height", RIDE_HEIGHT_MAX, 0.01, 0.05, 1.5),
     ("wheel_contact", "weight", "Reward weights", "Wheel contact", TEACHER_WHEEL_CONTACT_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("climb_progress", "weight", "Reward weights", "Climb progress", TEACHER_CLIMB_PROGRESS_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("climb_progress", "speed", "Reward weights", "Climb progress speed", CLIMB_PROGRESS_SPEED, 0.05, 0.05, 3),
+    ("climb_progress", "min_height", "Reward weights", "Climb progress height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
     ("upright", "weight", "Penalty weights", "Upright", TEACHER_UPRIGHT_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("wheel_wheel_collision", "weight", "Penalty weights", "Wheel collision", TEACHER_WHEEL_COLLISION_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("action_rate_l2", "weight", "Penalty weights", "Action rate", TEACHER_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -20, 20),
@@ -1187,9 +1342,11 @@ def _reward_fields() -> list[Field]:
     ("torso_contact", "force_ref", "Penalty weights", "Torso force reference", TEACHER_TORSO_CONTACT_FORCE_REF_N, 1, 1, 200),
     ("wheel_slip", "weight", "Penalty weights", "Wheel slip", TEACHER_SLIP_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("body_roll_l2", "weight", "Penalty weights", "Body roll", TEACHER_BODY_ROLL_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("tumble_climb", "weight", "Reward weights", "Tumble climb", TEACHER_TUMBLE_CLIMB_WEIGHT, _WEIGHT_STEP, -5, 5),
-    ("tumble_climb", "command_min", "Reward weights", "Tumble climb command", TUMBLE_CLIMB_COMMAND_MIN, 0.05, 0, 3),
-    ("tumble_climb", "stall_speed", "Reward weights", "Tumble climb stall", TUMBLE_CLIMB_STALL_SPEED, 0.05, 0, 2),
+    ("hip_pose", "weight", "Penalty weights", "Hip pose", TEACHER_HIP_POSE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("shin_level", "weight", "Penalty weights", "Shin level", TEACHER_SHIN_LEVEL_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("flat_tumble", "weight", "Penalty weights", "Flat tumble", TEACHER_FLAT_TUMBLE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("stand_still", "weight", "Penalty weights", "Stand still", TEACHER_STAND_STILL_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("stuck", "weight", "Penalty weights", "Stuck", TEACHER_STUCK_WEIGHT, _WEIGHT_STEP, -20, 20),
   )
   fields = [
     _note(
@@ -1202,9 +1359,18 @@ def _reward_fields() -> list[Field]:
   hints = {
     ("nominal_ride_height", "target_height"): "Meters of torso clearance the ride-height kernel aims for.",
     ("torso_contact", "force_ref"): "Newtons. The torso-contact penalty saturates at this force.",
-    ("tumble_climb", "weight"): "Scales the raw tumble action while stalled on stairs or a bump. The action is capped at the spin threshold.",
-    ("tumble_climb", "command_min"): "Forward command, in m/s, required before the tumble climb bonus turns on.",
-    ("tumble_climb", "stall_speed"): "Body forward speed below this, in m/s, counts as stalled.",
+    ("action_rate_l2", "weight"): "Sum of squared changes in the raw action. The tumble column is left out.",
+    ("climb_progress", "weight"): "Scales a term that rises toward 1 while tumbling on a bump, stairs, or the cube field with a positive forward command and a tall object in the height scan.",
+    ("climb_progress", "speed"): "Forward speed, in m/s. The term is about 0.6 here and near 1 at a few times this speed.",
+    ("climb_progress", "min_height"): "Meters. The height scan must contain a surface at least this far above its lowest hit. One wheel radius is 0.11 m.",
+    ("combined_tracking", "weight"): "Scales the product of the forward and yaw kernels. Either miss drives the bonus toward zero.",
+    ("combined_tracking", "lin_std"): "Forward-speed tolerance of the combined bonus, in m/s. Matches the forward tracking width.",
+    ("combined_tracking", "ang_std"): "Yaw-rate tolerance of the combined bonus, in rad/s. Matches the yaw tracking width.",
+    ("hip_pose", "weight"): "Mean squared hip angle from the thigh-down T-pose. Stays on during a spin on flat, wave, and rough ground. Zero only while tumbling on stairs or a speed bump.",
+    ("shin_level", "weight"): "Mean squared shin tilt from horizontal. Zero when each shin is parallel to the ground, including after a half turn. Stays on during a spin on flat, wave, and rough ground, and is zero only while tumbling on stairs or a speed bump.",
+    ("flat_tumble", "weight"): "Absolute tumble action on flat, wave, and rough columns. Stairs, speed bumps, and the cube field return 0.",
+    ("stand_still", "weight"): "Sum of absolute raw actions while the linear and yaw commands are both zero. A yaw-in-place command returns 0.",
+    ("stuck", "weight"): "1 when the forward command is above 0.2 m/s and body forward speed is below 0.1 m/s. Otherwise 0.",
   }
   for name, key, group, label, default, step, low, high in rows:
     fields.append(_num(
@@ -1260,14 +1426,23 @@ def _curriculum_fields() -> list[Field]:
 
 
 def _observation_fields() -> list[Field]:
-  """Active terms, the optional joint position, and the height scan."""
+  """Active terms, the actor's privileged path, and the height scan."""
   fields = [
     _note(
       "observations",
       "Proprio",
       "Shape",
-      "History is seconds of past samples. Turning a term off, or changing history, the scan, or the control rate, starts a new network.",
-    )
+      "History is seconds of past samples. Turning a term off, or changing history, the scan, the actor input, or the control rate, starts a new network.",
+    ),
+    _choice(
+      ("observations", "privileged_actor"),
+      "observations",
+      "Privileged",
+      "Actor input",
+      _PRIVILEGED_ACTOR_LATENT,
+      _ACTOR_INPUTS,
+      "Latent compresses privileged observations in the encoder before the policy. Raw concatenates them with proprioception. The critic always sees the raw privileged vector.",
+    ),
   ]
   for term in _TERMS:
     group = "Privileged" if term.group == "privileged" else "Proprio"
@@ -1349,10 +1524,26 @@ def _randomization_fields() -> list[Field]:
 
 
 def _terrain_fields() -> list[Field]:
-  """Which columns exist, and the numbers that shape them."""
-  fields = []
+  """Which columns exist, the forward-speed ceiling on each, and their shape."""
+  fields = [
+    _note(
+      "terrain",
+      "Columns",
+      "Velocity command ceiling",
+      "The number beside each column is the fastest forward command there, in m/s. "
+      "Draws are uniform inside the Simulation forward-speed range, and this ceiling cuts that window. Yaw is unchanged.",
+    )
+  ]
   for name, label in _COLUMNS:
-    fields.append(_switch(("terrain", "columns", name), "terrain", "Columns", label, True))
+    fields.append(_switch(
+      ("terrain", "columns", name), "terrain", "Columns", label, True,
+      term=name, role="enabled",
+    ))
+    fields.append(_num(
+      ("terrain", "velocity_ceiling", name), "terrain", "Columns",
+      f"{label} velocity ceiling", _VELOCITY_COMMAND_CEILING_M_S, 0.05, 0, 20,
+      term=name, role="ceiling",
+    ))
   fields.extend((
     Field(
       path=("terrain", "bump_radii"), tab="terrain", group="Shape", label="Bump heights",
@@ -1370,8 +1561,14 @@ def _terrain_fields() -> list[Field]:
 
 
 def _simulation_fields() -> list[Field]:
-  """Timing, servo gains, action scales, and the command ranges."""
+  """Action space, timing, servo gains, action scales, and the command ranges."""
   return [
+    _choice(
+      ("simulation", "action_space"), "simulation", "Action space", "Controller",
+      DEFAULT_ACTION_SPACE,
+      tuple((space.id, space.label) for space in ACTION_SPACES),
+      "11-D commands hip position, four knee sin poses, one shared tumble speed, and two wheel velocities. 10-D commands the same hips and wheels plus four knee angular velocities, with no tumble and no sin pose.",
+    ),
     _whole_num(
       ("simulation", "control_hz"), "simulation", "Timing", "Control rate",
       _TEACHER_CONTROL_HZ, 1, 1, 200, "Hertz. The 5 ms physics step must divide it.",
@@ -1379,14 +1576,15 @@ def _simulation_fields() -> list[Field]:
     _num(("simulation", "episode_length_s"), "simulation", "Timing", "Episode length", _EPISODE_LENGTH_S, 1, 1, 120, "Seconds before a reset."),
     _num(("simulation", "hip_stiffness"), "simulation", "Actuators", "Hip stiffness", HIP_SERVO_STIFFNESS, 10, 0, 5000, "N·m per radian of hip position error."),
     _num(("simulation", "hip_damping"), "simulation", "Actuators", "Hip damping", HIP_SERVO_DAMPING, 1, 0, 1000, "N·m per rad/s of hip speed."),
-    _num(("simulation", "knee_position_gain"), "simulation", "Actuators", "Knee position gain", KNEE_POSE_STIFFNESS, 1, 0, 500, "N·m per radian of knee position error. Holds the sin pose."),
-    _num(("simulation", "knee_velocity_gain"), "simulation", "Actuators", "Knee velocity gain", KNEE_VELOCITY_GAIN, 1, 0, 500, "N·m per rad/s of knee speed error. Tracks tumble speed."),
+    _num(("simulation", "knee_position_gain"), "simulation", "Actuators", "Knee position gain", KNEE_POSE_STIFFNESS, 1, 0, 500, "N·m per radian of knee position error. Holds the sin pose. The 10-D controller ignores this and holds knee stiffness at 0."),
+    _num(("simulation", "knee_velocity_gain"), "simulation", "Actuators", "Knee velocity gain", KNEE_VELOCITY_GAIN, 1, 0, 500, "N·m per rad/s of knee speed error. Tracks tumble speed, and the 10-D knee velocity command."),
     _num(("simulation", "hip_action_scale"), "simulation", "Actuators", "Hip action scale", HIP_ACTION_SCALE, 0.01, 0.01, 20, "Radians commanded by an action of 1."),
-    _num(("simulation", "knee_action_scale"), "simulation", "Actuators", "Knee tumble scale", KNEE_VELOCITY_ACTION_SCALE, 0.1, 0.01, 100, "rad/s of shared knee spin for each unit the tumble action sits above the threshold."),
+    _num(("simulation", "knee_action_scale"), "simulation", "Actuators", "Knee action scale", KNEE_VELOCITY_ACTION_SCALE, 0.1, 0.01, 100, "11-D: rad/s of shared knee spin for each unit the tumble action sits above the threshold. 10-D: rad/s of each knee for one unit of its velocity action."),
     _num(("simulation", "wheel_action_scale"), "simulation", "Actuators", "Wheel action scale", WHEEL_ACTION_SCALE, 0.5, 0.01, 100, "rad/s commanded by an action of 1."),
     _span(("simulation", "lin_vel_x"), "simulation", "Commands", "Forward speed", _TRAIN_LIN_VEL_X, 0.05, -20, 20, hint="Commanded forward speed, m/s."),
     _span(("simulation", "ang_vel_z"), "simulation", "Commands", "Yaw rate", _TRAIN_ANG_VEL_Z, 0.05, -20, 20, hint="Commanded yaw rate, rad/s."),
-    _num(("simulation", "standing_fraction"), "simulation", "Commands", "Standing fraction", _TRAIN_STANDING_PROB, 0.01, 0, 1, "Chance a new command is a full stop."),
+    _num(("simulation", "standing_fraction"), "simulation", "Commands", "Standing fraction", _TRAIN_STANDING_PROB, 0.01, 0, 1, "Chance a new command has zero linear speed."),
+    _num(("simulation", "standing_yaw_fraction"), "simulation", "Commands", "Standing yaw fraction", _TRAIN_STANDING_YAW_FRACTION, 0.01, 0, 1, "Share of those zero-linear commands that keep a yaw rate. The rest are a full stop."),
     _num(("simulation", "heading_fraction"), "simulation", "Commands", "Heading fraction", 0.0, 0.01, 0, 1, "Unused. This teacher does not track a heading."),
     _num(("simulation", "forward_fraction"), "simulation", "Commands", "Forward fraction", 0.0, 0.01, 0, 1, "Chance a command is forced straight ahead, at least 0.3 m/s."),
   ]

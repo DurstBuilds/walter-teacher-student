@@ -8,15 +8,17 @@ from mjlab.entity import Entity
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor
-from mjlab.utils.lab_api.math import quat_apply_inverse
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
 from walter_rl.assets.walter_fs.walter_constants import KNEE_TUMBLE_THRESHOLD
+from walter_rl.tasks.velocity.mdp.knee_actions import KneeTumbleAction, knee_axis_signs
 from walter_rl.tasks.velocity.mdp.observations import (
   motor_torques,
   wheel_contact_flags,
 )
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
+_BODY_FORWARD: dict[tuple[str, torch.dtype], torch.Tensor] = {}
 # Fallback when a contact sensor reports a hit but no force history.
 _TORSO_TOUCH_N = 1.0
 
@@ -34,16 +36,38 @@ _CLIMB_COLUMNS = frozenset({
   "pyramid_stairs",
   "pyramid_stairs_inv",
 })
+# Climb progress also pays on the cube field. Flat, waves, and rough do not.
+_PROGRESS_COLUMNS = _CLIMB_COLUMNS | {"random_grid"}
+# Flat tumble pays on these columns only. Stairs, bumps, and cubes do not.
+_GROUND_COLUMNS = frozenset({"flat", "wave", "random_rough"})
+# Horizontal length of the body forward axis. Below this the nose is near
+# vertical and that axis flips, so it is not a heading.
+_HEADING_FLAT_MIN = 0.25
 _TUMBLE_ACTION = "knee_tumble"
 _TUMBLE_INDEX_ATTR = "_tumble_climb_action_index"
 _CLIMB_TYPES_ATTR = "_tumble_climb_type_flags"
+_PROGRESS_TYPES_ATTR = "_climb_progress_type_flags"
+_GROUND_TYPES_ATTR = "_flat_tumble_type_flags"
+# Commands inside this band count as a full stop for the stand-still penalty.
+_STAND_COMMAND_EPS = 1e-4
+# Forward command above this, with body speed below the cap, counts as stuck.
+_STUCK_COMMAND_MIN = 0.2
+_STUCK_SPEED_MAX = 0.1
 # Forward command above this, and body speed below the stall, counts as stuck.
 TUMBLE_CLIMB_COMMAND_MIN = 0.2
 TUMBLE_CLIMB_STALL_SPEED = 0.15
+# ``1 - exp(-forward / this)`` is about 0.63 here and about 0.92 at 1 m/s.
+CLIMB_PROGRESS_SPEED = 0.4
+# One wheel radius. The height scan must see at least this much rise.
+CLIMB_PROGRESS_MIN_HEIGHT = _WHEEL_RADIUS_M
+_PROGRESS_SCAN = "privileged_height_scan"
 
 # Front then rear, left then right. Positive angle is toward body −X.
 _HIP_STANCE_NAMES = ("fl_hip", "fr_hip", "bl_hip", "br_hip")
 _HIP_STANCE_IDS = "_hip_stance_ids"
+_KNEE_STANCE_NAMES = ("fl_knee", "fr_knee", "bl_knee", "br_knee")
+_KNEE_STANCE_IDS = "_knee_stance_ids"
+_KNEE_AXIS_SIGNS = "_knee_axis_signs"
 
 
 def root_yaw(quat: torch.Tensor) -> torch.Tensor:
@@ -89,6 +113,24 @@ def track_yaw_rate(
   assert command is not None, f"Command '{command_name}' not found."
   error = torch.square(command[:, 2] - asset.data.root_link_ang_vel_b[:, 2])
   return torch.exp(-error / std**2)
+
+
+def combined_tracking(
+  env: ManagerBasedRlEnv,
+  lin_std: float,
+  ang_std: float,
+  command_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Bonus for matching forward speed and yaw rate together.
+
+  Product of the forward and yaw kernels. Either miss drives the return
+  toward zero, including a stopped body under a forward command with a
+  matched yaw rate. A correct standstill still returns 1.
+  """
+  forward = track_body_forward(env, lin_std, command_name, asset_cfg)
+  yaw = track_yaw_rate(env, ang_std, command_name, asset_cfg)
+  return forward * yaw
 
 
 def actual_linear_velocity(
@@ -138,6 +180,100 @@ def tumble_climb(
   return torch.where(active, capped, torch.zeros_like(capped))
 
 
+def climb_progress(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  speed: float = CLIMB_PROGRESS_SPEED,
+  min_height: float = CLIMB_PROGRESS_MIN_HEIGHT,
+  sensor_name: str = _PROGRESS_SCAN,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Saturating forward speed while tumbling on an obstacle.
+
+  The raw speed is ground speed along the current body heading, in m/s, and
+  ignores backward motion. Vertical speed is left out. The return is
+  ``1 - exp(-raw / speed)``, so it rises through about 0.6 at ``speed`` and
+  ceilings just under 1. Faster tumbling then adds almost nothing. The
+  reward weight scales that ceiling. A yaw command rotates the heading. The
+  forward command must be positive. Near vertical the heading is dropped and
+  the term is 0. The knees must be spinning or coasting, and the column must
+  be a speed bump, stairs, or the cube field. The height scan must contain a
+  surface at least ``min_height`` above its lowest hit, one wheel radius by
+  default. Flat, waves, rough, a short object, a missing scan, and a
+  controller without ``knee_tumble`` return 0.
+  """
+  engaged = _tumble_engaged(env)
+  on_obstacle = _obstacle_columns(env)
+  command = env.command_manager.get_command(command_name)
+  if engaged is None or on_obstacle is None or command is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  tall = _scan_sees_tall_object(env, sensor_name, min_height)
+  forward = torch.clamp(_heading_forward_speed(env, asset_cfg), min=0.0)
+  shaped = 1.0 - torch.exp(-forward / speed)
+  moving = engaged & on_obstacle & (command[:, 0] > 0.0) & tall
+  return torch.where(moving, shaped, torch.zeros_like(shaped))
+
+
+def flat_tumble(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Absolute tumble action on flat, wave, and rough columns.
+
+  Stairs, speed bumps, the cube field, a missing terrain grid, and a
+  missing ``knee_tumble`` term all return 0. The reward weight supplies
+  the sign.
+  """
+  raw = _tumble_raw(env)
+  on_ground = _ground_columns(env)
+  if raw is None or on_ground is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  return torch.where(on_ground, raw.abs(), torch.zeros_like(raw))
+
+
+def stuck(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
+  """1 when a forward command is met by almost no forward speed.
+
+  The command must be above 0.2 m/s and body-frame forward speed below
+  0.1 m/s. Backward speed counts as stuck. A missing command returns 0.
+  The reward weight supplies the sign.
+  """
+  command = env.command_manager.get_command(command_name)
+  if command is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  forward = actual_linear_velocity(env)
+  active = (command[:, 0] > _STUCK_COMMAND_MIN) & (forward < _STUCK_SPEED_MAX)
+  return active.to(dtype=forward.dtype)
+
+
+def stand_still(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
+  """Sum of absolute raw actions while linear and yaw commands are zero.
+
+  A yaw-in-place command, any linear command, a missing command, and an
+  empty action vector return 0. The reward weight supplies the sign.
+  """
+  command = env.command_manager.get_command(command_name)
+  action = env.action_manager.action
+  if command is None or action.numel() == 0:
+    return torch.zeros(env.num_envs, device=env.device)
+  stopped = command.abs().amax(dim=-1) <= _STAND_COMMAND_EPS
+  magnitude = action.abs().sum(dim=-1)
+  return torch.where(stopped, magnitude, torch.zeros_like(magnitude))
+
+
+def action_rate_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Sum of squared changes in the raw action, excluding knee tumble.
+
+  The change is the policy output before per-term scale. A tumble column
+  can jump when a spin starts, and that jump is left out. With no
+  ``knee_tumble`` term, including the 10-D controller, every column counts.
+  The reward weight supplies the sign.
+  """
+  squared = torch.square(env.action_manager.action - env.action_manager.prev_action)
+  index = _tumble_column(env)
+  if index < 0:
+    return squared.sum(dim=1)
+  kept = torch.cat((squared[:, :index], squared[:, index + 1 :]), dim=1)
+  return kept.sum(dim=1)
+
+
 def limb_torque_l2(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -175,19 +311,35 @@ def wheel_wheel_collision(env: ManagerBasedRlEnv) -> torch.Tensor:
   Each ``wheel_pair_*`` sensor watches one unordered pair. The count is the
   penalty signal; the reward weight supplies the sign.
   """
-  total: torch.Tensor | None = None
-  for name, sensor in env.scene.sensors.items():
-    # MuJoCo also registers each contact channel as a builtin sensor whose
-    # name starts with the same prefix. Only the contact sensors count pairs.
-    if not name.startswith("wheel_pair_") or not isinstance(sensor, ContactSensor):
-      continue
-    found = sensor.data.found
-    assert found is not None
-    hits = (found > 0).any(dim=-1).float()
-    total = hits if total is None else total + hits
-  if total is None:
+  sensors = _wheel_pair_sensors(env)
+  if not sensors:
     return torch.zeros(env.num_envs, device=env.device)
-  return total
+  found = torch.stack([_pair_found(sensor) for sensor in sensors])
+  # Each sensor contributes 0 or 1, so the sum is an exact pair count.
+  return (found > 0).any(dim=-1).float().sum(dim=0)
+
+
+def _wheel_pair_sensors(env: ManagerBasedRlEnv) -> tuple:
+  """Contact sensors named ``wheel_pair_*``, resolved once."""
+  cached = getattr(env, "_wheel_pair_sensors", None)
+  if cached is not None:
+    return cached
+  # MuJoCo also registers each contact channel as a builtin sensor whose
+  # name starts with the same prefix. Only the contact sensors count pairs.
+  sensors = tuple(
+    sensor
+    for name, sensor in env.scene.sensors.items()
+    if name.startswith("wheel_pair_") and isinstance(sensor, ContactSensor)
+  )
+  env._wheel_pair_sensors = sensors
+  return sensors
+
+
+def _pair_found(sensor: ContactSensor) -> torch.Tensor:
+  """``found`` for one pair. Missing data is a sensor setup error."""
+  found = sensor.data.found
+  assert found is not None
+  return found
 
 
 def nominal_ride_height(
@@ -325,6 +477,63 @@ def hip_inward(
   return _hip_inward(_hip_stance_angles(env, asset_cfg))
 
 
+def hip_pose(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Mean squared hip angle from the T-pose, in rad².
+
+  Zero is each thigh hanging straight down. The return stays on flat, wave,
+  and rough ground while the knees spin. It is 0 only on a climb column
+  while the 11-D tumble action is above ``KNEE_TUMBLE_THRESHOLD``. The 10-D
+  controller has no tumble action and keeps the penalty. The reward weight
+  supplies the sign.
+  """
+  penalty = torch.mean(torch.square(_hip_stance_angles(env, asset_cfg)), dim=-1)
+  return _zero_while_tumbling_on_climb(env, penalty)
+
+
+def shin_level(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Mean squared shin tilt from horizontal, in rad².
+
+  The world angle is ``hip + axis_sign * knee``. Front-left and back-right
+  knee axes point along −Y, so those knees use ``axis_sign`` −1. Squaring
+  that angle treats a half turn as a full miss, but the wheels are only
+  swapped: the shin is parallel to the ground at both 0 and π. The tilt is
+  ``asin(sin(angle))``, folded into ``[-π/2, π/2]``, so both poses are 0
+  and a vertical shin is the peak. A knee that cancels its hip stays at 0
+  at any hip angle. The return stays on flat, wave, and rough ground while
+  the knees spin. It is 0 only on a climb column while the 11-D tumble
+  action is above ``KNEE_TUMBLE_THRESHOLD``. The 10-D controller has no
+  tumble action and keeps the penalty. The reward weight supplies the sign.
+  """
+  angle = _world_shin_angles(env, asset_cfg)
+  tilt = torch.asin(torch.sin(angle).clamp(-1.0, 1.0))
+  penalty = torch.mean(torch.square(tilt), dim=-1)
+  return _zero_while_tumbling_on_climb(env, penalty)
+
+
+def _zero_while_tumbling_on_climb(
+  env: ManagerBasedRlEnv,
+  penalty: torch.Tensor,
+) -> torch.Tensor:
+  """Zero the penalty only while tumbling on a stair or speed-bump column.
+
+  Flat, wave, rough, and the cube field keep the penalty during a spin.
+  A missing tumble action or a missing terrain grid also keeps it.
+  """
+  raw = _tumble_raw(env)
+  flags = _climb_type_flags(env)
+  if raw is None or flags is None:
+    return penalty
+  on_climb = flags[env.scene.terrain.terrain_types]
+  spinning = raw > KNEE_TUMBLE_THRESHOLD
+  return torch.where(spinning & on_climb, torch.zeros_like(penalty), penalty)
+
+
 def _peak_torso_contact_force(sensor: ContactSensor) -> torch.Tensor:
   """Largest net contact-force magnitude on the torso sensor this step, in N."""
   data = sensor.data
@@ -401,6 +610,42 @@ def _hip_stance_angles(
   return asset.data.joint_pos[:, joint_ids]
 
 
+def _world_shin_angles(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """World shin angle per corner, ``hip + axis_sign * knee``, in radians."""
+  hip = _hip_stance_angles(env, asset_cfg)
+  knee = _knee_stance_angles(env, asset_cfg)
+  return hip + _knee_axis_signs(env) * knee
+
+
+def _knee_stance_angles(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Knee angles in ``fl, fr, bl, br`` order, shape ``(num_envs, 4)``."""
+  asset: Entity = env.scene[asset_cfg.name]
+  joint_ids = getattr(env, _KNEE_STANCE_IDS, None)
+  if not isinstance(joint_ids, torch.Tensor):
+    found, names = asset.find_joints(_KNEE_STANCE_NAMES, preserve_order=True)
+    if tuple(names) != _KNEE_STANCE_NAMES:
+      raise ValueError(f"Knee stance joints resolved to {names}, not {_KNEE_STANCE_NAMES}.")
+    joint_ids = torch.tensor(found, device=env.device, dtype=torch.long)
+    setattr(env, _KNEE_STANCE_IDS, joint_ids)
+  return asset.data.joint_pos[:, joint_ids]
+
+
+def _knee_axis_signs(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Y-axis sign of each knee, in the same corner order as the hip angles."""
+  signs = getattr(env, _KNEE_AXIS_SIGNS, None)
+  if isinstance(signs, torch.Tensor):
+    return signs
+  signs = knee_axis_signs(_KNEE_STANCE_NAMES, env.device)
+  setattr(env, _KNEE_AXIS_SIGNS, signs)
+  return signs
+
+
 def _hip_inward(angles: torch.Tensor) -> torch.Tensor:
   """Mean squared tuck. Front inward is positive; rear inward is negative."""
   front = torch.relu(angles[:, 0:2])
@@ -411,11 +656,26 @@ def _hip_inward(angles: torch.Tensor) -> torch.Tensor:
 
 def _actuated_effort(asset: Entity) -> tuple[torch.Tensor, torch.Tensor]:
   """Joint-space actuator force and velocity for hips, knees, and wheels."""
-  joint_ids, _names = asset.find_joints(_ACTUATED_JOINT_PATTERNS)
+  joint_ids = _cached_joint_ids(asset, _ACTUATED_JOINT_PATTERNS, "_actuated_joint_ids")
   return (
     asset.data.qfrc_actuator[:, joint_ids],
     asset.data.joint_vel[:, joint_ids],
   )
+
+
+def _cached_joint_ids(
+  asset: Entity,
+  patterns: str | tuple[str, ...],
+  attr: str,
+) -> torch.Tensor:
+  """Device joint index. A Python list index copies through the host."""
+  cached = getattr(asset, attr, None)
+  if isinstance(cached, torch.Tensor):
+    return cached
+  found, _names = asset.find_joints(patterns)
+  cached = torch.tensor(found, device=asset.data.joint_vel.device, dtype=torch.long)
+  setattr(asset, attr, cached)
+  return cached
 
 
 def _transport_denominator(
@@ -444,7 +704,7 @@ def _wheel_tangential_slip(asset: Entity) -> torch.Tensor:
   Every axle uses the same sign. Positive rate is the forward command on
   both sides, so the residual is not flipped per wheel.
   """
-  joint_ids, _names = asset.find_joints(_WHEEL_JOINT_PATTERN)
+  joint_ids = _cached_joint_ids(asset, _WHEEL_JOINT_PATTERN, "_wheel_joint_ids")
   omega = asset.data.joint_vel[:, joint_ids]
   forward = asset.data.root_link_lin_vel_b[:, :1]
   return (omega * _WHEEL_RADIUS_M - forward).abs()
@@ -473,13 +733,19 @@ def _wheel_contact_mask(
 
 def _tumble_raw(env: ManagerBasedRlEnv) -> torch.Tensor | None:
   """The knee-tumble scalar from the raw policy output, or None when absent."""
+  index = _tumble_column(env)
+  if index < 0:
+    return None
+  return env.action_manager.action[:, index]
+
+
+def _tumble_column(env: ManagerBasedRlEnv) -> int:
+  """Column of ``knee_tumble`` in the flat action, or -1 when that term is absent."""
   index = getattr(env, _TUMBLE_INDEX_ATTR, None)
   if index is None:
     index = _tumble_action_index(env)
     setattr(env, _TUMBLE_INDEX_ATTR, index)
-  if index < 0:
-    return None
-  return env.action_manager.action[:, index]
+  return index
 
 
 def _tumble_action_index(env: ManagerBasedRlEnv) -> int:
@@ -513,14 +779,129 @@ def _climb_stall(
 
 def _climb_type_flags(env: ManagerBasedRlEnv) -> torch.Tensor | None:
   """Bool per terrain column. None when the scene has no generated columns."""
-  if hasattr(env, _CLIMB_TYPES_ATTR):
-    return getattr(env, _CLIMB_TYPES_ATTR)
-  flags = _climb_flags_from_scene(env)
-  setattr(env, _CLIMB_TYPES_ATTR, flags)
+  return _named_column_flags(env, _CLIMB_COLUMNS, _CLIMB_TYPES_ATTR)
+
+
+def _tumble_engaged(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+  """True while knees are spinning or coasting. None without ``knee_tumble``."""
+  manager = getattr(env, "action_manager", None)
+  if manager is None or _TUMBLE_ACTION not in manager.active_terms:
+    return None
+  term = manager.get_term(_TUMBLE_ACTION)
+  if not isinstance(term, KneeTumbleAction):
+    return None
+  engaged = term._engaged
+  if engaged.shape[0] != env.num_envs:
+    return None
+  return engaged
+
+
+def _scan_sees_tall_object(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  min_height: float,
+) -> torch.Tensor:
+  """True when the scan's highest hit rises ``min_height`` above its lowest.
+
+  Misses are ignored. A miss reports the ray origin, which sits on the torso
+  and would look like a tall object. A missing sensor or an empty scan is false.
+  """
+  measured = _scan_height_span(env, sensor_name)
+  if measured is None:
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+  span, hit = measured
+  return hit & (span >= min_height)
+
+
+def _scan_height_span(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+  """Vertical span of valid hits, and whether the scan hit anything.
+
+  None when the sensor is missing. Misses are dropped: a miss reports the
+  ray origin on the torso and would look like a tall object.
+  """
+  if sensor_name not in env.scene.sensors:
+    return None
+  data = env.scene[sensor_name].data
+  distances = data.distances
+  hit_pos = data.hit_pos_w
+  if distances is None or hit_pos is None or distances.numel() == 0:
+    return None
+  valid = distances.reshape(env.num_envs, -1) >= 0
+  height = hit_pos[..., 2].reshape(env.num_envs, -1)
+  lowest = torch.where(valid, height, torch.full_like(height, float("inf"))).amin(-1)
+  highest = torch.where(valid, height, torch.full_like(height, float("-inf"))).amax(-1)
+  span = highest - lowest
+  hit = valid.any(-1) & torch.isfinite(span)
+  return span, hit
+
+
+def _ground_columns(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+  """True on flat, wave, or rough. None when the grid is missing."""
+  flags = _named_column_flags(env, _GROUND_COLUMNS, _GROUND_TYPES_ATTR)
+  if flags is None:
+    return None
+  return flags[env.scene.terrain.terrain_types]
+
+
+def _obstacle_columns(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+  """True on a bump, stair, or cube column. None when the grid is missing."""
+  flags = _named_column_flags(env, _PROGRESS_COLUMNS, _PROGRESS_TYPES_ATTR)
+  if flags is None:
+    return None
+  return flags[env.scene.terrain.terrain_types]
+
+
+def _heading_forward_speed(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Horizontal speed along the current body forward axis, in m/s.
+
+  Yaw-rate commands rotate this axis. The axis is projected onto the ground
+  so a pitched climb still counts as forward. Near vertical the projection
+  flips, and those steps contribute 0.
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  quat = asset.data.root_link_quat_w
+  body_x = _body_forward_row(quat).expand(quat.shape[0], 3)
+  flat = quat_apply(quat, body_x.contiguous())[:, :2]
+  length = torch.linalg.vector_norm(flat, dim=-1, keepdim=True)
+  direction = flat / length.clamp(min=1e-6)
+  velocity = asset.data.root_link_lin_vel_w[:, :2]
+  along = (direction * velocity).sum(dim=-1)
+  usable = length.squeeze(-1) >= _HEADING_FLAT_MIN
+  return torch.where(usable, along, torch.zeros_like(along))
+
+
+def _body_forward_row(quat: torch.Tensor) -> torch.Tensor:
+  """Unit body +X, cached so the step does not copy a host vector each time."""
+  key = (str(quat.device), quat.dtype)
+  cached = _BODY_FORWARD.get(key)
+  if cached is not None:
+    return cached
+  cached = torch.zeros(3, device=quat.device, dtype=quat.dtype)
+  cached[0] = 1.0
+  _BODY_FORWARD[key] = cached
+  return cached
+
+
+def _named_column_flags(
+  env: ManagerBasedRlEnv,
+  columns: frozenset[str],
+  attr: str,
+) -> torch.Tensor | None:
+  """Bool per sub-terrain, cached on ``env``. None when the grid is missing."""
+  if hasattr(env, attr):
+    return getattr(env, attr)
+  flags = _column_flags(env, columns)
+  setattr(env, attr, flags)
   return flags
 
 
-def _climb_flags_from_scene(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+def _column_flags(env: ManagerBasedRlEnv, columns: frozenset[str]) -> torch.Tensor | None:
   """One bool per sub-terrain name. None when the grid is missing."""
   terrain = getattr(env.scene, "terrain", None)
   generator = getattr(getattr(terrain, "cfg", None), "terrain_generator", None)
@@ -528,7 +909,7 @@ def _climb_flags_from_scene(env: ManagerBasedRlEnv) -> torch.Tensor | None:
     return None
   names = tuple(generator.sub_terrains)
   return torch.tensor(
-    [name in _CLIMB_COLUMNS for name in names],
+    [name in columns for name in names],
     device=terrain.terrain_types.device,
     dtype=torch.bool,
   )
@@ -553,8 +934,14 @@ def _body_projected_gravity(
 
 
 def _body_quat_w(asset: Entity, asset_cfg: SceneEntityCfg) -> torch.Tensor:
-  """World quaternion of one named body, or the root quaternion."""
+  """World quaternion of one named body, or the root quaternion.
+
+  A one-element body list is indexed with that Python int. Indexing with the
+  list itself copies through the host and stalls the step.
+  """
   body_ids = asset_cfg.body_ids
   if isinstance(body_ids, slice) or len(body_ids) == 0:
     return asset.data.root_link_quat_w
+  if len(body_ids) == 1:
+    return asset.data.body_link_quat_w[:, body_ids[0], :]
   return asset.data.body_link_quat_w[:, body_ids, :].squeeze(1)

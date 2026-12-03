@@ -171,7 +171,7 @@ def _evaluate(handler: Handler) -> None:
 
 
 def _debug(handler: Handler) -> None:
-  """Save the armed gains, then open the flat-ground action sliders."""
+  """Save the armed gains, then open the teacher-terrain action sliders."""
   body = handler.read_json()
   _store_values(body)
   _start(handler, "debug", debug_command, body)

@@ -74,7 +74,9 @@ def hf_pyramid_slope(
 ) -> terrain_gen.HfPyramidSlopedTerrainCfg:
   defaults: dict[str, Any] = dict(
     slope_range=(0.0, 0.7),
-    platform_width=2.0,
+    # Half-width 1.5 m. The yawed wheels reach 0.82 m from the root and
+    # reset shifts another 0.5 m, so a 1 m platform put wheels on the slope.
+    platform_width=3.0,
     border_width=0.25,
   )
   defaults.update(overrides)
@@ -87,7 +89,7 @@ def hf_pyramid_slope_inv(
 ) -> terrain_gen.HfPyramidSlopedTerrainCfg:
   defaults: dict[str, Any] = dict(
     slope_range=(0.0, 0.7),
-    platform_width=2.0,
+    platform_width=3.0,
     border_width=0.25,
     inverted=True,
   )
@@ -127,6 +129,8 @@ def discrete_obstacles(
     obstacle_width_range=(0.3, 1.0),
     obstacle_height_range=(0.05, 0.3),
     num_obstacles=40,
+    # Same footprint as the slope platform: yawed wheels plus the reset box.
+    platform_width=3.0,
     border_width=0.25,
   )
   defaults.update(overrides)

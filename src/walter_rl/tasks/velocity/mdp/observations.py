@@ -98,13 +98,26 @@ def joint_pos_sincos(
   leg is pointing.
   """
   asset: Entity = env.scene[asset_cfg.name]
-  joint_pos = asset.data.joint_pos[:, asset_cfg.joint_ids]
+  joint_pos = asset.data.joint_pos[:, _joint_index(asset_cfg, asset.data.joint_pos.device)]
   return torch.nan_to_num(
     torch.cat((torch.sin(joint_pos), torch.cos(joint_pos)), dim=-1),
     nan=0.0,
     posinf=0.0,
     neginf=0.0,
   )
+
+
+def _joint_index(asset_cfg: SceneEntityCfg, device: torch.device) -> torch.Tensor | slice:
+  """Joint ids as a device index. A Python list index copies through the host."""
+  ids = asset_cfg.joint_ids
+  if isinstance(ids, slice):
+    return ids
+  cached = getattr(asset_cfg, "_joint_index", None)
+  if isinstance(cached, torch.Tensor) and cached.device == device:
+    return cached
+  cached = torch.tensor(ids, device=device, dtype=torch.long)
+  asset_cfg._joint_index = cached
+  return cached
 
 
 def motor_torques(
@@ -268,16 +281,40 @@ def _wheel_ground(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-  """Flags and weight-normalized normals, each ``(num_envs, 8)``."""
-  sensors = _installed_wheel_sensors(env)
-  if sensors is not None:
-    return _wheel_ground_from_sensors(sensors)
-  asset: Entity = env.scene[asset_cfg.name]
-  return _wheel_ground_from_contacts(env, asset)
+  """Flags and weight-normalized normals, each ``(num_envs, 8)``.
+
+  The eight sensors are read together. The result is reused while each
+  sensor still returns the same ``data`` object mjlab cached for this step.
+  """
+  sensors = _wheel_ground_sensors(env)
+  if sensors is None:
+    asset: Entity = env.scene[asset_cfg.name]
+    return _wheel_ground_from_contacts(env, asset)
+  identity = tuple(id(sensor.data) for sensor in sensors)
+  cached = getattr(env, "_wheel_ground_cache", None)
+  if cached is not None and cached[0] == identity:
+    return cached[1], cached[2]
+  reading = _wheel_ground_from_sensors(sensors)
+  env._wheel_ground_cache = (identity, reading[0], reading[1])
+  return reading
 
 
-def _installed_wheel_sensors(env: ManagerBasedRlEnv) -> list | None:
+def _wheel_ground_sensors(env: ManagerBasedRlEnv) -> list | None:
   """The eight ``wheel_ground_*`` sensors, or None when one is absent."""
+  cached = getattr(env, "_wheel_ground_sensors", None)
+  if cached is not None or getattr(env, "_wheel_ground_sensors_missing", False):
+    return cached
+  found = _lookup_wheel_ground_sensors(env)
+  if found is None:
+    env._wheel_ground_sensors_missing = True
+    return None
+  _require_shared_contact_frame(found)
+  env._wheel_ground_sensors = found
+  return found
+
+
+def _lookup_wheel_ground_sensors(env: ManagerBasedRlEnv) -> list | None:
+  """Resolve ``wheel_ground_0`` through ``wheel_ground_7``, or None."""
   sensors = env.scene.sensors
   found = []
   for name in _WHEEL_GROUND_SENSOR_NAMES:
@@ -288,23 +325,50 @@ def _installed_wheel_sensors(env: ManagerBasedRlEnv) -> list | None:
   return found
 
 
+def _require_shared_contact_frame(sensors: list) -> None:
+  """The batched normal is only meaningful when every sensor uses one frame."""
+  reduce, frame = _contact_frame(sensors[0])
+  for sensor in sensors[1:]:
+    other_reduce, other_frame = _contact_frame(sensor)
+    if other_reduce == reduce and other_frame == frame:
+      continue
+    raise ValueError(
+      "wheel_ground sensors must share reduce and global_frame, "
+      f"got {reduce!r}/{frame} and {other_reduce!r}/{other_frame}."
+    )
+
+
+def _contact_frame(sensor: object) -> tuple[object, bool]:
+  """``reduce`` mode and whether the wrench is stored in the world frame."""
+  cfg = getattr(sensor, "cfg", None)
+  return getattr(cfg, "reduce", "maxforce"), bool(getattr(cfg, "global_frame", False))
+
+
 def _wheel_ground_from_sensors(
   sensors: list,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-  """Stack one flag and one normal load per installed wheel sensor."""
-  flags = []
-  normals = []
+  """One flag and one normal load per wheel, stacked on the wheel axis."""
+  found, force = _stacked_contact(sensors)
+  active = found > 0
+  normal = _contact_normal(sensors[0], force) * active.to(dtype=force.dtype)
+  flags = active.any(dim=-1).to(dtype=torch.float32)
+  forces = normal.sum(dim=-1) / _ROBOT_WEIGHT_N
+  return _finite(flags), _finite(forces)
+
+
+def _stacked_contact(sensors: list) -> tuple[torch.Tensor, torch.Tensor]:
+  """``found`` and ``force`` as ``(num_envs, 8, slots, ...)``."""
+  founds = []
+  forces = []
   for sensor in sensors:
-    flag, normal = _sensor_flag_and_normal(sensor)
-    flags.append(flag)
-    normals.append(normal)
-  flag_row = torch.stack(flags, dim=-1)
-  force_row = torch.stack(normals, dim=-1) / _ROBOT_WEIGHT_N
-  return _finite(flag_row), _finite(force_row)
+    found, force = _slot_found_and_force(sensor)
+    founds.append(found)
+    forces.append(force)
+  return torch.stack(founds, dim=1), torch.stack(forces, dim=1)
 
 
-def _sensor_flag_and_normal(sensor: object) -> tuple[torch.Tensor, torch.Tensor]:
-  """Contact bit and summed normal force for one wheel sensor."""
+def _slot_found_and_force(sensor: object) -> tuple[torch.Tensor, torch.Tensor]:
+  """Restore the slot axis the per-sensor loop used to unsqueeze."""
   data = sensor.data
   found = data.found
   force = data.force
@@ -317,10 +381,7 @@ def _sensor_flag_and_normal(sensor: object) -> tuple[torch.Tensor, torch.Tensor]
     found = found.unsqueeze(-1)
   if force.ndim == 2:
     force = force.unsqueeze(1)
-  active = found > 0
-  normal = _contact_normal(sensor, force) * active.to(dtype=force.dtype)
-  flag = active.any(dim=-1).to(dtype=torch.float32)
-  return flag, normal.sum(dim=-1)
+  return found, force
 
 
 def _contact_normal(sensor: object, force: torch.Tensor) -> torch.Tensor:

@@ -133,7 +133,6 @@ _ACTION_UNIT = {
   "JointVelocityAction": "rad/s",
   "LockableWheelVelocityAction": "rad/s",
   "AbsoluteKneeSinAction": "sin",
-  "KneeTumbleAction": "rad/s",
 }
 _ACTION_KIND = {
   "JointPositionAction": "position",
@@ -264,9 +263,9 @@ def _scaled_command(term: Any, env_idx: int, index: int) -> tuple[float, float]:
   """Physical command and the full-scale bar for one action column.
 
   The bar fills when the raw policy output reaches ±1. The printed number
-  is that output times the term scale, in radians or rad/s. Knee tumble is
-  the exception: the number is the shared spin actually sent to the knees,
-  which stays 0 until the raw action crosses the latch.
+  is that output times the term scale, in radians or rad/s. Knee tumble
+  prints the raw action itself. Its spin command stays 0 until that action
+  crosses the latch, so the speed is not a readout of the policy output.
   """
   if type(term).__name__ == "KneeTumbleAction":
     return _tumble_command(term, env_idx)
@@ -278,18 +277,17 @@ def _scaled_command(term: Any, env_idx: int, index: int) -> tuple[float, float]:
 
 
 def _tumble_command(term: Any, env_idx: int) -> tuple[float, float]:
-  """Applied knee spin in rad/s, and the bar length for one raw unit of excess.
+  """Raw tumble action, with the bar full at the spin threshold.
 
-  ``raw * scale`` is not the motor command. Above the threshold the spin is
-  ``(raw - threshold) * scale``. Below it, a knee that has not yet crossed
-  its commanded angle, or that angle plus 180°, keeps the coast speed.
+  The number is the policy output on every step. The knee speed is a
+  different signal: ``(raw - threshold) * scale`` only while the action is
+  above the latch, and the coast speed while a knee is still finishing.
   """
-  scale = float(term._scale)
-  if not math.isfinite(scale) or scale == 0.0:
-    raw = float(term.raw_action[env_idx, 0].detach().cpu())
+  raw = float(term.raw_action[env_idx, 0].detach().cpu())
+  threshold = float(getattr(term.cfg, "threshold", 1.0))
+  if not math.isfinite(threshold) or threshold <= 0.0:
     return raw, 1.0
-  speed = float(term._speed_cmd[env_idx].detach().cpu())
-  return speed, abs(scale)
+  return raw, threshold
 
 
 def _scale_at(term: Any, env_idx: int, index: int) -> float:

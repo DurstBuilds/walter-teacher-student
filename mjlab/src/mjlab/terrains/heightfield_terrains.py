@@ -532,7 +532,11 @@ class HfRandomUniformTerrainCfg(SubTerrainCfg):
       material=material_name,
     )
 
-    spawn_height = (noise_lo + noise_hi) / 2
+    # The noise midpoint is under the crests. Reset also shifts the root by
+    # half a meter and a full yaw, so a wheel was starting inside the field.
+    # The highest cell clears every sample; a trough is at most one noise
+    # range below that.
+    spawn_height = float(max_physical_height)
     origin = np.array([self.size[0] / 2, self.size[1] / 2, spawn_height])
 
     flat_patches = _compute_flat_patches(

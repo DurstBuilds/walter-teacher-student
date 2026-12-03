@@ -11,7 +11,6 @@ from dataclasses import replace
 from itertools import combinations
 from typing import Literal
 
-from mjlab.actuator import DcMotorActuatorCfg
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.envs.mdp.actions import (
@@ -53,9 +52,9 @@ from walter_rl.tasks.velocity.mdp.curriculums import (
   terrain_levels_with_bump_gate,
   write_cot_weight,
 )
-from walter_rl.tasks.velocity.mdp.knee_actions import (
-  AbsoluteKneeSinActionCfg,
-  KneeTumbleActionCfg,
+from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
+  DEFAULT_ACTION_SPACE,
+  install_action_space,
 )
 from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityActionCfg
 from walter_rl.tasks.velocity.mdp.course import course_generator_cfg
@@ -65,31 +64,32 @@ from walter_rl.assets.walter_fs.walter_constants import (
   HIP_COMMAND_CLIP_FRONT,
   HIP_COMMAND_CLIP_REAR,
   KNEE_ACTION_SCALE,
-  KNEE_POSE_STIFFNESS,
-  KNEE_TUMBLE_COAST_SPEED,
-  KNEE_TUMBLE_HYSTERESIS,
-  KNEE_TUMBLE_THRESHOLD,
-  KNEE_VELOCITY_ACTION_SCALE,
-  KNEE_VELOCITY_GAIN,
   RIDE_HEIGHT_MAX,
   WHEEL_ACTION_SCALE,
   get_walter_fs_robot_cfg,
 )
 from walter_rl.tasks.velocity.mdp import (
+  CLIMB_PROGRESS_MIN_HEIGHT,
+  CLIMB_PROGRESS_SPEED,
   TUMBLE_CLIMB_COMMAND_MIN,
   TUMBLE_CLIMB_STALL_SPEED,
+  action_rate_l2,
   actual_linear_velocity,
   actual_yaw_rate,
   body_ang_vel_xy_l2,
   body_roll_l2,
+  climb_progress,
   clipped_height_scan,
+  combined_tracking,
   cost_of_transport,
   cost_of_transport_metric,
   finite_builtin_sensor,
   finite_joint_pos_rel,
   finite_joint_vel_rel,
   finite_projected_gravity,
+  flat_tumble,
   hip_inward,
+  hip_pose,
   joint_pos_sincos,
   limb_torque_l2,
   mechanical_power,
@@ -98,6 +98,9 @@ from walter_rl.tasks.velocity.mdp import (
   non_finite_root,
   orientation_error,
   physics_parameters,
+  shin_level,
+  stand_still,
+  stuck,
   torso_contact_flag,
   track_body_forward,
   track_yaw_rate,
@@ -116,6 +119,8 @@ from walter_rl.tasks.velocity.mdp import (
 # Privileged 11-D teacher (--teacher training). Hips 4, knee sin 4, tumble 1, wheels 2.
 TEACHER_FORWARD_TRACK_WEIGHT = 2.0
 TEACHER_YAW_TRACK_WEIGHT = 1.5
+# Product of the forward and yaw kernels. Full weight only when both match.
+TEACHER_COMBINED_TRACK_WEIGHT = 2.0
 TEACHER_UPRIGHT_WEIGHT = -1.0  # 1 + g_z is 0 level, 1 on the side.
 TEACHER_WHEEL_CONTACT_WEIGHT = 1.5  # Eight of eight wheels on ground → full weight.
 TEACHER_ACTION_RATE_WEIGHT = -0.1
@@ -131,6 +136,17 @@ TEACHER_COT_WEIGHT = 0.0  # Scheduled via curriculum; base registration weight.
 TEACHER_RIDE_HEIGHT_WEIGHT = 0.2
 # Raw tumble action, capped at the spin threshold, while stalled on a climb.
 TEACHER_TUMBLE_CLIMB_WEIGHT = 0.15
+# m/s along the spawn heading while tumbling on a bump, stairs, or cubes.
+TEACHER_CLIMB_PROGRESS_WEIGHT = 2.0
+# Mean squared hip angle from the thigh-down T-pose.
+TEACHER_HIP_POSE_WEIGHT = -0.5
+# Mean squared world shin angle from the T-pose horizontal.
+TEACHER_SHIN_LEVEL_WEIGHT = -0.1
+# Absolute tumble action on flat, wave, and rough columns.
+TEACHER_FLAT_TUMBLE_WEIGHT = -0.5
+# Sum of absolute actions while linear and yaw commands are both zero.
+TEACHER_STAND_STILL_WEIGHT = -0.1
+TEACHER_STUCK_WEIGHT = -10.0  # 1 while commanded forward and barely moving.
 
 # Kernel widths (not reward weights).
 _LIN_VEL_STD = math.sqrt(0.25)
@@ -356,26 +372,32 @@ _TERRAIN_SCAN_RESOLUTION = 0.1
 _TERRAIN_SCAN_OFFSET = (0.4, 0.0)
 
 
-# Cube root of a unit uniform draw on [-1, 1] m/s body-frame forward.
+# Uniform draw on [-1, 1] m/s body-frame forward.
 _TRAIN_LIN_VEL_X = (-1.0, 1.0)
-_TRAIN_LIN_VEL_X_POWER = 1.0 / 3.0
+# Per-column cap on that draw. The default matches the range, so it does not cut.
+_VELOCITY_COMMAND_CEILING_M_S = max(abs(_TRAIN_LIN_VEL_X[0]), abs(_TRAIN_LIN_VEL_X[1]))
+_TRAIN_LIN_VEL_X_POWER = 1.0
 # Uniform yaw rate, rad/s. One quarter of resamples are forced to zero.
 _TRAIN_ANG_VEL_Z = (-1.0, 1.0)
 _TRAIN_ZERO_YAW_PROB = 0.25
 _TRAIN_STANDING_PROB = 0.15
+# Share of those zero-linear commands that still yaw. The rest are a full stop.
+_TRAIN_STANDING_YAW_FRACTION = 0.5
 
 
 def _configure_simple_commands(cfg: ManagerBasedRlEnvCfg) -> None:
   """Sample body-frame forward speed, and a yaw rate on three quarters of draws.
 
-  Forward speed is drawn from -1 to 1 m/s with a cube-root bias. Yaw rate
+  Forward speed is drawn uniformly from -1 to 1 m/s. Yaw rate
   is uniform on ±1 rad/s, then set to zero on 25% of resamples. Fifteen
-  percent of resamples are a full stop, which also zeros yaw.
+  percent of resamples have zero linear speed. Half of those keep a yaw
+  rate, and the other half are a full stop.
   """
   twist = cfg.commands["twist"]
   assert isinstance(twist, UniformVelocityCommandCfg)
   twist.heading_command = False
   twist.rel_standing_envs = _TRAIN_STANDING_PROB
+  twist.standing_yaw_fraction = _TRAIN_STANDING_YAW_FRACTION
   twist.rel_heading_envs = 0.0
   twist.rel_forward_envs = 0.0
   twist.rel_world_envs = 0.0
@@ -810,11 +832,13 @@ def walter_fs_privileged_teacher_env_cfg(
   lock_waist(cfg)
   _set_command_delay(cfg)
   _configure_actions(cfg)
-  _install_teacher_knee_velocity(cfg)
+  install_action_space(cfg, DEFAULT_ACTION_SPACE)
   _install_scene_terrain(cfg, task, play=play)
   _install_teacher_sensors(cfg)
   _install_teacher_observations(cfg)
   _install_teacher_rewards(cfg)
+  # Viser keeps the first 20 bars and drops the rest. Show every teacher term.
+  cfg.viewer.reward_bar_max_terms = len(cfg.rewards)
   _install_teacher_events(cfg)
   _install_teacher_curriculum(cfg)
   # A belly or head bump is a reward penalty. It does not end the episode.
@@ -879,6 +903,19 @@ def _install_teacher_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
     add_lights=True,
   )
   cfg.scene.terrain.max_init_terrain_level = 0
+  _install_velocity_ceilings(cfg)
+
+
+def _install_velocity_ceilings(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Cap each column's forward command at the global speed until the panel edits it."""
+  twist = cfg.commands["twist"]
+  assert isinstance(twist, UniformVelocityCommandCfg)
+  generator = cfg.scene.terrain.terrain_generator if cfg.scene.terrain is not None else None
+  if generator is None:
+    return
+  twist.lin_vel_x_ceiling = {
+    name: _VELOCITY_COMMAND_CEILING_M_S for name in generator.sub_terrains
+  }
 
 
 def _teacher_sub_terrains() -> dict:
@@ -1059,11 +1096,6 @@ def _install_teacher_observations(cfg: ManagerBasedRlEnvCfg) -> None:
       concatenate_terms=True,
       enable_corruption=False,
     ),
-    "proprio_clean": ObservationGroupCfg(
-      terms=_teacher_proprio_terms(history_length=history),
-      concatenate_terms=True,
-      enable_corruption=False,
-    ),
     "privileged": ObservationGroupCfg(
       terms=_teacher_privileged_terms(),
       concatenate_terms=True,
@@ -1141,6 +1173,16 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
       weight=TEACHER_YAW_TRACK_WEIGHT,
       params={"command_name": "twist", "std": _ANG_VEL_STD},
     ),
+    "combined_tracking": RewardTermCfg(
+      func=combined_tracking,
+      weight=TEACHER_COMBINED_TRACK_WEIGHT,
+      params={
+        "command_name": "twist",
+        "lin_std": _LIN_VEL_STD,
+        "ang_std": _ANG_VEL_STD,
+        "asset_cfg": robot,
+      },
+    ),
     "nominal_ride_height": RewardTermCfg(
       func=nominal_ride_height,
       weight=TEACHER_RIDE_HEIGHT_WEIGHT,
@@ -1173,7 +1215,7 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
       params={"command_name": "twist", "asset_cfg": robot},
     ),
     "action_rate_l2": RewardTermCfg(
-      func=mdp.action_rate_l2,
+      func=action_rate_l2,
       weight=TEACHER_ACTION_RATE_WEIGHT,
     ),
     "limb_torque_l2": RewardTermCfg(
@@ -1209,10 +1251,45 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
         "asset_cfg": robot,
       },
     ),
+    "climb_progress": RewardTermCfg(
+      func=climb_progress,
+      weight=TEACHER_CLIMB_PROGRESS_WEIGHT,
+      params={
+        "command_name": "twist",
+        "speed": CLIMB_PROGRESS_SPEED,
+        "min_height": CLIMB_PROGRESS_MIN_HEIGHT,
+        "sensor_name": "privileged_height_scan",
+        "asset_cfg": robot,
+      },
+    ),
     "body_roll_l2": RewardTermCfg(
       func=body_roll_l2,
       weight=TEACHER_BODY_ROLL_WEIGHT,
       params={"asset_cfg": robot},
+    ),
+    "hip_pose": RewardTermCfg(
+      func=hip_pose,
+      weight=TEACHER_HIP_POSE_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
+    "shin_level": RewardTermCfg(
+      func=shin_level,
+      weight=TEACHER_SHIN_LEVEL_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
+    "flat_tumble": RewardTermCfg(
+      func=flat_tumble,
+      weight=TEACHER_FLAT_TUMBLE_WEIGHT,
+    ),
+    "stand_still": RewardTermCfg(
+      func=stand_still,
+      weight=TEACHER_STAND_STILL_WEIGHT,
+      params={"command_name": "twist"},
+    ),
+    "stuck": RewardTermCfg(
+      func=stuck,
+      weight=TEACHER_STUCK_WEIGHT,
+      params={"command_name": "twist"},
     ),
   }
   cfg.metrics = {
@@ -1408,63 +1485,6 @@ def _set_command_delay(cfg: ManagerBasedRlEnvCfg) -> None:
     replace(act, delay_min_lag=low, delay_max_lag=high)
     for act in robot.articulation.actuators
   )
-
-
-def _install_teacher_knee_velocity(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Replace the knee velocity slice with a sin pose plus one tumble speed.
-
-  ``[0:4]`` hip position, scale ±70 deg, position PD.
-  ``[4:8]`` knee sin pose. Each raw action is clipped to ``[0, 1]`` and
-  equals ``-sin`` of the world shin angle on every knee. 0 is horizontal and
-  1 lifts the forward wheel. The front-left and back-right knee axes point
-  along -Y, so the same pose is a positive joint angle on those two.
-  ``[8]`` knee tumble. Raw values above ``KNEE_TUMBLE_THRESHOLD`` spin every
-  knee at ``(raw - threshold) * KNEE_VELOCITY_ACTION_SCALE`` rad/s and ignore
-  the sin pose. When the action falls through the threshold, each knee keeps
-  turning forward at ``KNEE_TUMBLE_COAST_SPEED`` until ``hip + knee`` crosses that knee's commanded angle or that angle plus 180°.
-  ``[9:11]`` wheel velocity, one command for the four left axles and one
-  for the four right axles.
-  """
-  wheel = cfg.actions.pop("wheel_vel")
-  cfg.actions["knee_pos"] = AbsoluteKneeSinActionCfg(
-    entity_name="robot",
-    actuator_names=(r".*_knee",),
-    scale=1.0,
-    offset=0.0,
-  )
-  cfg.actions["knee_tumble"] = KneeTumbleActionCfg(
-    entity_name="robot",
-    actuator_names=(r".*_knee",),
-    scale=KNEE_VELOCITY_ACTION_SCALE,
-    offset=0.0,
-    use_default_offset=False,
-    threshold=KNEE_TUMBLE_THRESHOLD,
-    hysteresis=KNEE_TUMBLE_HYSTERESIS,
-    coast_speed=KNEE_TUMBLE_COAST_SPEED,
-  )
-  cfg.actions["wheel_vel"] = SideCoupledWheelVelocityActionCfg(
-    entity_name=wheel.entity_name,
-    actuator_names=wheel.actuator_names,
-    left_actuator_names=wheel.left_actuator_names,
-    right_actuator_names=wheel.right_actuator_names,
-    scale=wheel.scale,
-    use_default_offset=False,
-  )
-  robot = cfg.scene.entities["robot"]
-  assert robot.articulation is not None
-  robot.articulation.actuators = tuple(
-    _knee_pose_servo(act) for act in robot.articulation.actuators
-  )
-
-
-def _knee_pose_servo(cfg):
-  """Position stiffness for the sin pose. Damping tracks tumble speed."""
-  if not isinstance(cfg, DcMotorActuatorCfg):
-    return cfg
-  names = cfg.target_names_expr
-  if not any(str(name).endswith("_knee") for name in names):
-    return cfg
-  return replace(cfg, stiffness=KNEE_POSE_STIFFNESS, damping=KNEE_VELOCITY_GAIN)
 
 
 def _install_teacher_curriculum(cfg: ManagerBasedRlEnvCfg) -> None:

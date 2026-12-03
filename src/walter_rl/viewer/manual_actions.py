@@ -15,7 +15,7 @@ import torch
 import viser
 
 from mjlab.envs import ManagerBasedRlEnv
-from mjlab.envs.mdp.actions.actions import JointPositionAction
+from mjlab.envs.mdp.actions.actions import JointPositionAction, JointVelocityAction
 
 from walter_rl.tasks.velocity.mdp.knee_actions import (
   AbsoluteKneeSinAction,
@@ -141,6 +141,8 @@ def _term_channels(term: object) -> list[ActionChannel]:
     return _wheel_channels(term)
   if isinstance(term, AbsoluteKneeSinAction):
     return _named_channels(term, "Knees", _knee_channel)
+  if isinstance(term, JointVelocityAction):
+    return _named_channels(term, "Knees", _knee_velocity_channel)
   if isinstance(term, JointPositionAction):
     return _named_channels(term, "Hips", _hip_channel)
   return _named_channels(term, "Actions", _generic_channel)
@@ -187,6 +189,20 @@ def _knee_channel(_term, label: str, group: str) -> ActionChannel:
     maximum=1.0,
     initial=0.0,
     marks=((0.0, "0"), (1.0, "1")),
+  )
+
+
+def _knee_velocity_channel(term, label: str, group: str) -> ActionChannel:
+  """Knee angular velocity. ±1 is one action scale, in rad/s, joint frame."""
+  scale = _scalar_scale(term)
+  return ActionChannel(
+    label=label,
+    group=group,
+    hint=f"Raw output. ±1 commands ±{scale:g} rad/s in the joint frame.",
+    minimum=-_RAW_SPAN,
+    maximum=_RAW_SPAN,
+    initial=0.0,
+    marks=_UNIT_MARKS,
   )
 
 

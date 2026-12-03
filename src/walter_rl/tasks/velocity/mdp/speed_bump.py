@@ -6,11 +6,13 @@ extent. The generator places that corner at a world position and adds it to
 every geom position. A robot spawned at ``origin`` with yaw 0 faces +x and
 meets the bumps head-on.
 
-``origin`` is on flat ground before the first bump: halfway from the
-minimum-x corner to the nearest bump footprint, at ``y = size[1] / 2`` and
-``z = 0`` (the ground surface, same z convention as the flat box terrain).
-The slab ``x < leading`` is flat across the full tile width, where
-``leading`` is that nearest footprint edge.
+``origin`` is on flat ground before the first bump, at ``y = size[1] / 2``
+and ``z = 0`` (the ground surface, same z convention as the flat box
+terrain). It sits one spawn clearance back from the nearest footprint, and
+the layout keeps that much flat ground behind the origin too. Clearance
+covers the yawed wheel envelope plus the ±0.5 m reset box, so a wheel does
+not start inside a bump. The slab ``x < leading`` is flat across the full
+tile width, where ``leading`` is that nearest footprint edge.
 
 Bump-center x positions are meters in this same tile frame. Read them with
 :func:`bump_centers_for`. Each center's y is ``size[1] / 2``.
@@ -37,6 +39,19 @@ from mjlab.utils.color import brand_ramp
 
 WHEEL_RADIUS_M = 0.11
 ROBOT_LENGTH_M = 0.78
+# Front wheel center in the back_torso frame at the zero pose. Full yaw
+# swings this point through every heading, and reset_base then shifts the
+# root by up to half a meter. The pad keeps the wheel skin off the bump.
+_FRONT_WHEEL_X_M = 0.645
+_FRONT_WHEEL_Y_M = 0.295
+_RESET_HALF_M = 0.5
+_SPAWN_PAD_M = 0.02
+_SPAWN_CLEARANCE_M = (
+  math.hypot(_FRONT_WHEEL_X_M, _FRONT_WHEEL_Y_M)
+  + WHEEL_RADIUS_M
+  + _RESET_HALF_M
+  + _SPAWN_PAD_M
+)
 
 _ROW_COUNT = 10
 _YAW_START_ROW = 4
@@ -231,7 +246,9 @@ def _layout_strips(
   inner_width = size[1] - 2.0 * border
   fit_yaw = max_yaw if row >= _YAW_START_ROW else 0.0
   half_x = _footprint_half_x(inner_width, fit_yaw, profile_half)
-  x_lo = border + half_x
+  # The approach has to hold the origin and a full clearance in front of it.
+  approach = max(border, 2.0 * _SPAWN_CLEARANCE_M)
+  x_lo = approach + half_x
   x_hi = size[0] - border - half_x
   gap_lo = spacing_lengths[0] * ROBOT_LENGTH_M
   gap_hi = spacing_lengths[1] * ROBOT_LENGTH_M
@@ -256,8 +273,9 @@ def _origin_and_leading(
   """Spawn point and the x where the flat approach ends.
 
   With no bumps the tile is flat and the origin is the patch center.
-  Otherwise the origin is mid-way from x=0 to the closest footprint edge,
-  on the centerline, at ground level.
+  Otherwise the origin is one clearance back from the closest footprint
+  edge, on the centerline, at ground level. Halfway left the yawed wheels
+  inside the first bump once reset shifted the root forward.
   """
   y = size[1] * 0.5
   if not strips:
@@ -267,7 +285,10 @@ def _origin_and_leading(
     strip.x - _footprint_half_x(inner, strip.yaw, profile_half) for strip in strips
   )
   leading = max(float(back), 0.0)
-  return np.array([leading * 0.5, y, 0.0]), leading
+  origin_x = leading - _SPAWN_CLEARANCE_M
+  if origin_x < _SPAWN_CLEARANCE_M:
+    origin_x = min(_SPAWN_CLEARANCE_M, leading * 0.5)
+  return np.array([origin_x, y, 0.0]), leading
 
 
 def _approach_patches(

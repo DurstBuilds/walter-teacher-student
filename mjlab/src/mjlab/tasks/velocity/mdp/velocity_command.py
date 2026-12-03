@@ -103,6 +103,48 @@ def _sample_range(
   return low + (high - low) * unit
 
 
+def _sample_span(
+  rand: torch.Tensor,
+  low: torch.Tensor,
+  high: torch.Tensor,
+  power: float,
+) -> torch.Tensor:
+  """Scale one unit draw into a per-environment ``[low, high]``.
+
+  ``power`` matches :func:`_sample_range`: 1 is uniform, and below 1 the
+  density rises toward ``high``. A zero-width span returns ``low``.
+  """
+  unit = rand.uniform_(0.0, 1.0)
+  if power != 1.0:
+    unit = unit.pow_(power)
+  return low + (high - low) * unit
+
+
+def _capped_forward_bounds(
+  low: float,
+  high: float,
+  ceiling: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Intersect ``[low, high]`` with ``±ceiling`` for each environment.
+
+  When a ceiling misses the global range, the sample collapses to the
+  global endpoint closest to zero, then clamped into ``±ceiling``.
+  """
+  capped_high = torch.minimum(ceiling.new_full(ceiling.shape, high), ceiling)
+  capped_low = torch.maximum(ceiling.new_full(ceiling.shape, low), -ceiling)
+  overlap = capped_low <= capped_high
+  # The global endpoint closest to zero, then pulled inside ±ceiling.
+  closest = min(max(0.0, low), high)
+  nearest = torch.minimum(
+    torch.maximum(ceiling.new_full(ceiling.shape, closest), -ceiling),
+    ceiling,
+  )
+  return (
+    torch.where(overlap, capped_low, nearest),
+    torch.where(overlap, capped_high, nearest),
+  )
+
+
 def _zero_yaw(
   command: torch.Tensor,
   env_ids: torch.Tensor,
@@ -137,6 +179,8 @@ class UniformVelocityCommand(CommandTerm):
       self.num_envs, dtype=torch.bool, device=self.device
     )
     self.is_standing_env = torch.zeros_like(self.is_heading_env)
+    self.is_turning_stand_env = torch.zeros_like(self.is_heading_env)
+    self._stand_yaw = torch.zeros(self.num_envs, device=self.device)
     self.is_world_env = torch.zeros_like(self.is_heading_env)
     self.is_forward_env = torch.zeros_like(self.is_heading_env)
 
@@ -153,6 +197,10 @@ class UniformVelocityCommand(CommandTerm):
         (self.num_envs,), ride_range[1], device=self.device
       )
       self._command_buf = torch.zeros(self.num_envs, 4, device=self.device)
+
+    # Filled on the first resample from ``lin_vel_x_ceiling`` and the grid.
+    self._ceiling_ready = False
+    self._ceiling_tensor: torch.Tensor | None = None
 
     # Set by create_gui() when the viewer is active.
     self._joystick_enabled: viser.GuiCheckboxHandle | None = None
@@ -184,9 +232,7 @@ class UniformVelocityCommand(CommandTerm):
 
   def _resample_command(self, env_ids: torch.Tensor) -> None:
     r = torch.empty(len(env_ids), device=self.device)
-    self.vel_command_b[env_ids, 0] = _sample_range(
-      r, self.cfg.ranges.lin_vel_x, self.cfg.lin_vel_x_power
-    )
+    self._sample_forward(env_ids, r)
     self.vel_command_b[env_ids, 1] = r.uniform_(*self.cfg.ranges.lin_vel_y)
     self.vel_command_b[env_ids, 2] = r.uniform_(*self.cfg.ranges.ang_vel_z)
     _zero_yaw(self.vel_command_b, env_ids, r, self.cfg.zero_ang_vel_prob)
@@ -211,7 +257,9 @@ class UniformVelocityCommand(CommandTerm):
       self.vel_command_b[fwd_ids, 1] = 0.0
       self.vel_command_b[fwd_ids, 2] = 0.0
 
+    self._cap_forward(env_ids)
     self._resample_ride_height(env_ids, r)
+    self._mark_standing_turns(env_ids, r)
 
   def reset(self, env_ids: torch.Tensor | slice | None) -> dict[str, float]:
     extras = super().reset(env_ids)
@@ -250,9 +298,100 @@ class UniformVelocityCommand(CommandTerm):
       self.vel_command_b[w_ids, 0] = cos_h * vx_w + sin_h * vy_w
       self.vel_command_b[w_ids, 1] = -sin_h * vx_w + cos_h * vy_w
 
-    standing_env_ids = self.is_standing_env.nonzero(as_tuple=False).flatten()
-    self.vel_command_b[standing_env_ids, :] = 0.0
-    self.vel_command_w[standing_env_ids, :] = 0.0
+    self._cap_forward(None)
+    self._hold_standing()
+
+  def _mark_standing_turns(self, env_ids: torch.Tensor, rand: torch.Tensor) -> None:
+    """Give a fraction of the new standing commands a yaw rate and no linear speed."""
+    self.is_turning_stand_env[env_ids] = False
+    fraction = self.cfg.standing_yaw_fraction
+    if fraction <= 0.0:
+      return
+    turn = self.is_standing_env[env_ids] & (rand.uniform_(0.0, 1.0) <= fraction)
+    turn_ids = env_ids[turn]
+    if len(turn_ids) == 0:
+      return
+    low, high = self.cfg.ranges.ang_vel_z
+    yaw = torch.empty(len(turn_ids), device=self.device).uniform_(low, high)
+    self.is_turning_stand_env[turn_ids] = True
+    self._stand_yaw[turn_ids] = yaw
+    self.vel_command_b[turn_ids, :2] = 0.0
+    self.vel_command_b[turn_ids, 2] = yaw
+    self.vel_command_w[turn_ids, :2] = 0.0
+
+  def _hold_standing(self) -> None:
+    """Zero standing commands. Turning stands keep the yaw drawn at resample."""
+    standing = self.is_standing_env.nonzero(as_tuple=False).flatten()
+    self.vel_command_b[standing, :] = 0.0
+    self.vel_command_w[standing, :] = 0.0
+    turning = self.is_turning_stand_env.nonzero(as_tuple=False).flatten()
+    if len(turning) == 0:
+      return
+    yaw = self._stand_yaw[turning]
+    self.vel_command_b[turning, 2] = yaw
+    self.vel_command_w[turning, 2] = yaw
+
+  def _sample_forward(self, env_ids: torch.Tensor, rand: torch.Tensor) -> None:
+    """Draw forward speed. A terrain ceiling narrows the global range."""
+    bounds = self._forward_bounds(env_ids)
+    power = self.cfg.lin_vel_x_power
+    if bounds is None:
+      self.vel_command_b[env_ids, 0] = _sample_range(
+        rand, self.cfg.ranges.lin_vel_x, power
+      )
+      return
+    low, high = bounds
+    self.vel_command_b[env_ids, 0] = _sample_span(rand, low, high, power)
+
+  def _cap_forward(self, env_ids: torch.Tensor | None) -> None:
+    """Pull the live forward command inside the current terrain ceiling."""
+    bounds = self._forward_bounds(env_ids)
+    if bounds is None:
+      return
+    low, high = bounds
+    if env_ids is None:
+      current = self.vel_command_b[:, 0]
+      self.vel_command_b[:, 0] = torch.minimum(torch.maximum(current, low), high)
+      return
+    current = self.vel_command_b[env_ids, 0]
+    self.vel_command_b[env_ids, 0] = torch.minimum(torch.maximum(current, low), high)
+
+  def _forward_bounds(
+    self, env_ids: torch.Tensor | None
+  ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Per-environment forward limits, or ``None`` when no ceiling applies."""
+    table = self._ceiling_table()
+    if table is None:
+      return None
+    terrain = getattr(self._env.scene, "terrain", None)
+    types = getattr(terrain, "terrain_types", None)
+    if types is None:
+      return None
+    picked = types if env_ids is None else types[env_ids]
+    low, high = self.cfg.ranges.lin_vel_x
+    return _capped_forward_bounds(low, high, table[picked])
+
+  def _ceiling_table(self) -> torch.Tensor | None:
+    """Forward ceilings in sub-terrain order. ``None`` leaves the range alone."""
+    if self._ceiling_ready:
+      return self._ceiling_tensor
+    self._ceiling_ready = True
+    self._ceiling_tensor = self._build_ceiling_table()
+    return self._ceiling_tensor
+
+  def _build_ceiling_table(self) -> torch.Tensor | None:
+    """One ceiling per generator column. Missing names use the global max speed."""
+    ceilings = self.cfg.lin_vel_x_ceiling
+    if not ceilings:
+      return None
+    terrain = getattr(self._env.scene, "terrain", None)
+    generator = getattr(getattr(terrain, "cfg", None), "terrain_generator", None)
+    if generator is None:
+      return None
+    low, high = self.cfg.ranges.lin_vel_x
+    fallback = max(abs(low), abs(high))
+    values = [float(ceilings.get(name, fallback)) for name in generator.sub_terrains]
+    return torch.tensor(values, device=self.device, dtype=self.vel_command_b.dtype)
 
   def _resample_ride_height(self, env_ids: torch.Tensor, rand: torch.Tensor) -> None:
     """Sample torso ride height. A fixed fraction is forced to the maximum."""
@@ -448,6 +587,11 @@ class UniformVelocityCommandCfg(CommandTermCfg):
   heading_command: bool = False
   heading_control_stiffness: float = 1.0
   rel_standing_envs: float = 0.0
+  standing_yaw_fraction: float = 0.0
+  """Share of standing commands that keep a yaw rate from ``ranges.ang_vel_z``.
+
+  The rest are a full stop. This draw skips ``zero_ang_vel_prob``, so the
+  turn is not cancelled. Linear velocity stays at zero either way."""
   rel_heading_envs: float = 1.0
   rel_world_envs: float = 0.0
   """Fraction of environments that use world-frame velocity commands.
@@ -466,9 +610,16 @@ class UniformVelocityCommandCfg(CommandTermCfg):
   lin_vel_x_power: float = 1.0
   """Exponent on a unit uniform draw before it is scaled into ``lin_vel_x``.
   1 is uniform. Below 1 the density rises toward the top of the range."""
+  lin_vel_x_ceiling: dict[str, float] | None = None
+  """Maximum |forward command| in m/s, keyed by sub-terrain name.
+
+  The draw stays inside ``ranges.lin_vel_x``, then this ceiling cuts it.
+  Yaw is unchanged. ``None``, an empty map, or a scene with no generator
+  leaves the range alone. A name missing from the map uses the global max."""
   zero_ang_vel_prob: float = 0.0
-  """Chance a resampled yaw rate is set to 0. Independent of standing, which
-  still zeros the whole command."""
+  """Chance a resampled yaw rate is set to 0. Independent of standing.
+
+  A full stop still zeros yaw. A standing turn draws a new yaw afterward."""
 
   @dataclass
   class Ranges:

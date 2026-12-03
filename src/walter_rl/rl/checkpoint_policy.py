@@ -6,9 +6,13 @@ import torch
 from tensordict import TensorDict
 
 from mjlab.envs import ManagerBasedRlEnv
+from mjlab.envs.mdp.actions.actions import JointPositionAction, JointVelocityAction
 
-_HIP_ACTION_DIM = 4
-_KNEE_ACTION_DIM = 4
+from walter_rl.tasks.velocity.mdp.knee_actions import (
+  AbsoluteKneeSinAction,
+  KneeTumbleAction,
+)
+from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityAction
 
 
 class CheckpointPolicy:
@@ -25,22 +29,53 @@ class CheckpointPolicy:
     """No recurrent state to clear."""
 
   def control_errors(self, env_idx: int) -> tuple[tuple[str, float, float], ...]:
-    """Mean hip, knee, and wheel commands for the Viser motors overlay."""
+    """Mean command of each action-term type for the Viser motors overlay.
+
+    Columns follow the action manager. A tumble term is its own row, and a
+    knee-velocity plant does not borrow the wheel slice.
+    """
     action = _policy_action(self._env)
-    if action is None:
+    manager = _action_manager(self._env)
+    if action is None or manager is None:
       return ()
-    hip_end = _HIP_ACTION_DIM
-    knee_end = hip_end + _KNEE_ACTION_DIM
     row = action[env_idx]
-    return (
-      ("mean hip", float(row[:hip_end].mean().detach().cpu()), 1.0),
-      ("mean knee", float(row[hip_end:knee_end].mean().detach().cpu()), 1.0),
-      ("mean wheel", float(row[knee_end:].mean().detach().cpu()), 1.0),
-    )
+    found: list[tuple[str, float, float]] = []
+    cursor = 0
+    for name in manager.active_terms:
+      term = manager.get_term(name)
+      width = int(term.action_dim)
+      label = _term_error_label(term)
+      if label is not None and cursor + width <= row.shape[-1]:
+        mean = float(row[cursor:cursor + width].mean().detach().cpu())
+        found.append((label, mean, 1.0))
+      cursor += width
+    return tuple(found)
 
   def __call__(self, obs: dict | TensorDict) -> torch.Tensor:
     """Return the deterministic action for the current observations."""
     return self._model(_as_tensordict(obs))
+
+
+def _term_error_label(term: object) -> str | None:
+  """Row name for one action term, or None when this overlay does not summarize it."""
+  if isinstance(term, SideCoupledWheelVelocityAction):
+    return "mean wheel"
+  if isinstance(term, KneeTumbleAction):
+    return "mean tumble"
+  if isinstance(term, AbsoluteKneeSinAction):
+    return "mean knee"
+  if isinstance(term, JointVelocityAction):
+    return "mean knee"
+  if isinstance(term, JointPositionAction):
+    return "mean hip"
+  return None
+
+
+def _action_manager(env: ManagerBasedRlEnv | None):
+  """The live action manager, when this policy is attached to an environment."""
+  if env is None:
+    return None
+  return getattr(env.unwrapped, "action_manager", None)
 
 
 def _policy_action(env: ManagerBasedRlEnv | None) -> torch.Tensor | None:

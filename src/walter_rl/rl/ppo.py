@@ -116,7 +116,7 @@ def privileged_teacher_ppo_runner_cfg(
   iterations. Discount is 0.99 and GAE lambda is 0.95. The actor encodes
   ``privileged`` to a 32-D latent.
   The actor reads clean ``proprio`` plus the privileged latent. The critic
-  stays ``MLPModel`` on ``proprio_clean`` plus the raw privileged vector.
+  stays ``MLPModel`` on that same ``proprio`` plus the raw privileged vector.
   ``rnd_cfg`` and ``symmetry_cfg`` stay unset.
   """
   cfg = walter_ppo_runner_cfg(
@@ -132,7 +132,7 @@ def privileged_teacher_ppo_runner_cfg(
   )
   cfg["obs_groups"] = {
     "actor": ["proprio", "privileged"],
-    "critic": ["proprio_clean", "privileged"],
+    "critic": ["proprio", "privileged"],
   }
   cfg["actor"]["class_name"] = _PRIVILEGED_ACTOR_CLASS
   cfg["actor"]["latent_dim"] = _PRIVILEGED_LATENT_DIM
