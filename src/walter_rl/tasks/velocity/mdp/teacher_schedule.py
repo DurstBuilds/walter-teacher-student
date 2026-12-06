@@ -43,6 +43,7 @@ __all__ = [
   "PHASE_C_END",
   "STEPS_PER_ITER",
   "cot_weight",
+  "knot_value",
   "learning_iteration",
   "schedule_phase",
   "terrain_columns_unlocked",
@@ -68,9 +69,18 @@ def cot_weight(
   """Non-negative cost-of-transport weight for this learning iteration.
 
   The reward already returns the negative cost, so this weight stays
-  non-negative and the product is a penalty.
+  non-negative and the product is a penalty. See :func:`knot_value`.
+  """
+  return knot_value(iteration, knots)
 
-  With ``knots`` omitted, the built-in ramp is:
+
+def knot_value(
+  iteration: int,
+  knots: Sequence[Sequence[float]] | None = None,
+) -> float:
+  """Piecewise-linear schedule value for this learning iteration.
+
+  With ``knots`` omitted, the built-in cost-of-transport ramp is:
 
   - iteration < 300: ``0``
   - 300 <= iteration < 1500: linear ``0`` to ``COT_MID`` (0.1)
@@ -80,14 +90,14 @@ def cot_weight(
   Iteration 300 is the start of the phase-B ramp, so the weight is 0.
   Iteration 1500 is 0.1. Iteration 3000 is 0.25.
 
-  ``knots`` is a list of ``(iteration, weight)`` points. The value is the
+  ``knots`` is a list of ``(iteration, value)`` points. The value is the
   first point up through that iteration, linear between points, and the
   last point from its iteration on. :data:`DEFAULT_KNOTS` matches the
   built-in ramp.
   """
   if knots is None:
     return _builtin_cot_weight(iteration)
-  return _knot_cot_weight(iteration, knots)
+  return _knot_value(iteration, knots)
 
 
 def terrain_columns_unlocked(iteration: int, unlock_at: int | None = None) -> bool:
@@ -137,8 +147,8 @@ def _builtin_phase(iteration: int) -> str:
   return "D"
 
 
-def _knot_cot_weight(iteration: int, knots: Sequence[Sequence[float]]) -> float:
-  """Piecewise linear weight. The last knot is held after its iteration."""
+def _knot_value(iteration: int, knots: Sequence[Sequence[float]]) -> float:
+  """Piecewise linear value. The last knot is held after its iteration."""
   points = _knot_points(knots)
   if iteration <= points[0][0]:
     return points[0][1]

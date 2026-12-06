@@ -68,6 +68,7 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   TEACHER_BUMP_HEIGHT_R,
   TEACHER_CLIMB_PROGRESS_WEIGHT,
   TEACHER_COMBINED_TRACK_WEIGHT,
+  TEACHER_COT_WEIGHT,
   TEACHER_FLAT_TUMBLE_WEIGHT,
   TEACHER_FORWARD_TRACK_WEIGHT,
   TEACHER_HIP_POSE_WEIGHT,
@@ -94,7 +95,40 @@ from walter_rl.tasks.velocity.mdp.teacher_schedule import (
   DEFAULT_KNOTS,
   DEFAULT_SPEED_BUMP_UNLOCK,
   PHASE_A_END,
-  cot_weight,
+  knot_value,
+)
+
+_COT_TARGET = "rewards.cost_of_transport.weight"
+_MAX_RAMPS = 16
+_RAMP_HYPER_KEYS = (
+  "learning_rate",
+  "entropy_coef",
+  "clip_param",
+  "gamma",
+  "lam",
+  "epochs",
+  "minibatches",
+  "desired_kl",
+  "save_interval",
+)
+_HYPER_ALG_ATTR = {
+  "learning_rate": "learning_rate",
+  "entropy_coef": "entropy_coef",
+  "clip_param": "clip_param",
+  "gamma": "gamma",
+  "lam": "lam",
+  "epochs": "num_learning_epochs",
+  "minibatches": "num_mini_batches",
+  "desired_kl": "desired_kl",
+}
+_REWARD_PARAM_KEYS = (
+  "std",
+  "lin_std",
+  "ang_std",
+  "target_height",
+  "force_ref",
+  "speed",
+  "min_height",
 )
 
 _PPO = privileged_teacher_ppo_runner_cfg(max_iterations=1)
@@ -236,6 +270,7 @@ def parse_overlay(payload: dict) -> dict:
   """Copy the defaults, then keep only known fields from ``payload``."""
   if not isinstance(payload, dict):
     raise OverlayError("Training config must be a JSON object.")
+  payload = _migrate_legacy_curriculum(payload)
   values = default_overlay()
   for field in FIELDS:
     if not field.path or field.kind == "note":
@@ -281,7 +316,28 @@ def panel_schema() -> dict:
         {"id": option_id, "label": label} for option_id, label in field.options
       ]
     fields.append(item)
-  return {"tabs": [{"id": tab_id, "label": label} for tab_id, label in _TABS], "fields": fields}
+  return {
+    "tabs": [{"id": tab_id, "label": label} for tab_id, label in _TABS],
+    "fields": fields,
+    "ramp_targets": list(ramp_targets()),
+  }
+
+
+def ramp_targets() -> tuple[dict, ...]:
+  """Reward and hyperparam fields that can join the curriculum ramp."""
+  return _RAMP_TARGETS
+
+
+def scheduled_targets(overlay: dict) -> set[str]:
+  """Target ids currently listed under ``curriculum.ramps``."""
+  ramps = overlay.get("curriculum", {}).get("ramps", [])
+  if not isinstance(ramps, list):
+    return set()
+  return {
+    str(item["target"])
+    for item in ramps
+    if isinstance(item, dict) and "target" in item
+  }
 
 
 def apply_env(cfg, overlay: dict) -> None:
@@ -299,18 +355,18 @@ def apply_playback_rewards(cfg, overlay: dict) -> None:
   """Write the armed reward weights onto a play or debug scene.
 
   The viewer bars show each term times its weight. Playback clears the
-  curriculum, so the cost-of-transport step event is pointed at these knots
-  and the term starts at the schedule's value for iteration 0.
+  curriculum, so the step event is pointed at these ramps and each scheduled
+  reward starts at the schedule's value for iteration 0.
   """
   _apply_rewards(cfg, overlay["rewards"])
-  if "cot_weight" not in cfg.events or "cost_of_transport" not in cfg.rewards:
+  if "cot_weight" not in cfg.events:
     return
-  knots = [[int(pair[0]), float(pair[1])] for pair in overlay["curriculum"]["knots"]]
+  ramps = _overlay_ramps(overlay)
   steps = int(overlay["hyperparams"]["steps_per_env"])
   params = cfg.events["cot_weight"].params
-  params["knots"] = knots
+  params["ramps"] = ramps
   params["steps_per_iter"] = steps
-  cfg.rewards["cost_of_transport"].weight = cot_weight(0, knots)
+  _apply_reward_ramps(cfg, ramps, iteration=0)
 
 
 def apply_debug_servos(cfg, overlay: dict) -> None:
@@ -329,23 +385,50 @@ def apply_debug_servos(cfg, overlay: dict) -> None:
 def apply_ppo(agent_cfg: dict, overlay: dict) -> None:
   """Write the hyperparameter tab and the privileged actor input onto a runner config."""
   hyper = overlay["hyperparams"]
+  scheduled = {
+    ramp["target"].removeprefix("hyperparams."): ramp
+    for ramp in _overlay_ramps(overlay)
+    if str(ramp["target"]).startswith("hyperparams.")
+  }
   algo = agent_cfg["algorithm"]
-  algo["learning_rate"] = float(hyper["learning_rate"])
-  algo["entropy_coef"] = float(hyper["entropy_coef"])
-  algo["clip_param"] = float(hyper["clip_param"])
-  algo["gamma"] = float(hyper["gamma"])
-  algo["lam"] = float(hyper["lam"])
-  algo["num_learning_epochs"] = int(hyper["epochs"])
-  algo["num_mini_batches"] = int(hyper["minibatches"])
-  algo["desired_kl"] = float(hyper["desired_kl"])
+  algo["learning_rate"] = float(_hyper_value(hyper, scheduled, "learning_rate"))
+  algo["entropy_coef"] = float(_hyper_value(hyper, scheduled, "entropy_coef"))
+  algo["clip_param"] = float(_hyper_value(hyper, scheduled, "clip_param"))
+  algo["gamma"] = float(_hyper_value(hyper, scheduled, "gamma"))
+  algo["lam"] = float(_hyper_value(hyper, scheduled, "lam"))
+  algo["num_learning_epochs"] = int(_hyper_value(hyper, scheduled, "epochs"))
+  algo["num_mini_batches"] = int(_hyper_value(hyper, scheduled, "minibatches"))
+  algo["desired_kl"] = float(_hyper_value(hyper, scheduled, "desired_kl"))
   agent_cfg["num_steps_per_env"] = int(hyper["steps_per_env"])
-  agent_cfg["save_interval"] = int(hyper["save_interval"])
+  agent_cfg["save_interval"] = int(_hyper_value(hyper, scheduled, "save_interval"))
   agent_cfg["actor"]["hidden_dims"] = [int(value) for value in hyper["actor_hidden"]]
   agent_cfg["critic"]["hidden_dims"] = [int(value) for value in hyper["critic_hidden"]]
   agent_cfg["actor"]["encoder_hidden_dims"] = [int(value) for value in hyper["encoder_hidden"]]
   agent_cfg["actor"]["latent_dim"] = int(hyper["latent_dim"])
   agent_cfg["actor"]["distribution_cfg"]["init_std"] = float(hyper["init_std"])
   _apply_privileged_actor(agent_cfg, overlay["observations"]["privileged_actor"])
+
+
+def apply_hyperparam_ramps(runner, overlay: dict, iteration: int) -> None:
+  """Write scheduled hyperparams onto a live PPO runner for this iteration."""
+  for ramp in _overlay_ramps(overlay):
+    target = str(ramp["target"])
+    if not target.startswith("hyperparams."):
+      continue
+    key = target.removeprefix("hyperparams.")
+    value = knot_value(iteration, ramp["knots"])
+    if key == "save_interval":
+      runner.cfg["save_interval"] = int(value)
+      continue
+    attr = _HYPER_ALG_ATTR.get(key)
+    if attr is None:
+      continue
+    number = int(value) if key in ("epochs", "minibatches") else float(value)
+    setattr(runner.alg, attr, number)
+    if key == "learning_rate":
+      runner.alg.learning_rate = float(value)
+      for group in runner.alg.optimizer.param_groups:
+        group["lr"] = float(value)
 
 
 def layout_fingerprint(overlay: dict) -> dict:
@@ -669,7 +752,7 @@ def _apply_curriculum(cfg, overlay: dict) -> None:
   """Pass the ramp and level rules through the curriculum term params."""
   curriculum = overlay["curriculum"]
   steps = int(overlay["hyperparams"]["steps_per_env"])
-  knots = [[int(pair[0]), float(pair[1])] for pair in curriculum["knots"]]
+  ramps = _overlay_ramps(overlay)
   levels = cfg.curriculum["terrain_levels"].params
   levels["promote_distance_m"] = float(curriculum["promote_distance_m"])
   levels["demote_fraction"] = float(curriculum["demote_fraction"])
@@ -677,10 +760,81 @@ def _apply_curriculum(cfg, overlay: dict) -> None:
   columns["unlock_iteration"] = int(curriculum["unlock_iteration"])
   columns["speed_bump_unlock_iteration"] = int(curriculum["speed_bump_unlock_iteration"])
   columns["steps_per_iter"] = steps
-  cfg.curriculum["teacher_schedule"].params["knots"] = knots
+  cfg.curriculum["teacher_schedule"].params["ramps"] = ramps
   cfg.curriculum["teacher_schedule"].params["steps_per_iter"] = steps
-  cfg.events["cot_weight"].params["knots"] = knots
+  cfg.events["cot_weight"].params["ramps"] = ramps
   cfg.events["cot_weight"].params["steps_per_iter"] = steps
+  _apply_reward_ramps(cfg, ramps, iteration=0)
+
+
+def _overlay_ramps(overlay: dict) -> list[dict]:
+  """Copy curriculum ramps as ``{target, knots}`` dicts."""
+  ramps = []
+  for item in overlay["curriculum"]["ramps"]:
+    ramps.append({
+      "target": str(item["target"]),
+      "knots": [[int(pair[0]), float(pair[1])] for pair in item["knots"]],
+    })
+  return ramps
+
+
+def _apply_reward_ramps(cfg, ramps: list[dict], *, iteration: int) -> None:
+  """Write scheduled reward targets onto a config at one iteration."""
+  for ramp in ramps:
+    target = str(ramp["target"])
+    if not target.startswith("rewards."):
+      continue
+    _write_cfg_reward_target(cfg, target, float(knot_value(iteration, ramp["knots"])))
+
+
+def _write_cfg_reward_target(cfg, target: str, value: float) -> None:
+  """Set one reward weight or scalar param on a freshly built config."""
+  parts = target.split(".")
+  if len(parts) != 3 or parts[0] != "rewards":
+    raise OverlayError(f"Unknown reward target '{target}'.")
+  _prefix, name, key = parts
+  term = cfg.rewards.get(name)
+  if term is None:
+    raise OverlayError(f"Unknown reward '{name}'.")
+  if key == "weight":
+    term.weight = value
+    return
+  if key in _REWARD_PARAM_KEYS:
+    term.params[key] = value
+    return
+  raise OverlayError(f"Unknown reward field '{target}'.")
+
+
+def _hyper_value(hyper: dict, scheduled: dict, key: str) -> float:
+  """Tab value, or the iteration-0 knot when this hyperparam is scheduled."""
+  ramp = scheduled.get(key)
+  if ramp is None:
+    return hyper[key]
+  return knot_value(0, ramp["knots"])
+
+
+def _migrate_legacy_curriculum(payload: dict) -> dict:
+  """Turn an old ``curriculum.knots`` list into a cost-of-transport ramp."""
+  curriculum = payload.get("curriculum")
+  if not isinstance(curriculum, dict) or "ramps" in curriculum:
+    return payload
+  knots = curriculum.get("knots")
+  if knots is None:
+    return payload
+  migrated = dict(payload)
+  curr = dict(curriculum)
+  curr["ramps"] = [{"target": _COT_TARGET, "knots": knots}]
+  curr.pop("knots", None)
+  migrated["curriculum"] = curr
+  return migrated
+
+
+def _default_ramps() -> list[dict]:
+  """Built-in schedule: cost of transport only."""
+  return [{
+    "target": _COT_TARGET,
+    "knots": [[int(iteration), float(weight)] for iteration, weight in DEFAULT_KNOTS],
+  }]
 
 
 def _apply_randomization(cfg, rand: dict) -> None:
@@ -993,6 +1147,8 @@ def _validate(field: Field, value: object):
     return _as_range(value, field)
   if field.kind == "knots":
     return _as_knots(value, field)
+  if field.kind == "param_ramps":
+    return _as_param_ramps(value, field)
   if field.kind == "float_list":
     return _as_number_list(value, field, whole=False)
   if field.kind == "int_list":
@@ -1047,22 +1203,52 @@ def _as_range(value: object, field: Field) -> list:
 
 
 def _as_knots(value: object, field: Field) -> list[list]:
-  """Two to eight increasing ``[iteration, weight]`` points."""
+  """Two to eight increasing ``[iteration, value]`` points."""
   if not isinstance(value, list) or not 2 <= len(value) <= 8:
-    raise OverlayError("The cost of transport ramp needs 2 to 8 points.")
+    raise OverlayError(f"{field.label} needs 2 to 8 points.")
   points = []
   for item in value:
     if not isinstance(item, (list, tuple)) or len(item) != 2:
-      raise OverlayError("Each ramp point needs an iteration and a weight.")
+      raise OverlayError("Each ramp point needs an iteration and a value.")
     iteration = _whole(item[0], "Ramp iteration")
-    weight = _finite(item[1], "Ramp weight")
+    weight = (
+      _whole(item[1], "Ramp value") if field.whole else _finite(item[1], "Ramp value")
+    )
     _bounds(iteration, "Ramp iteration", 0, 1_000_000)
-    _bounds(weight, "Ramp weight", field.low, field.high)
+    _bounds(weight, "Ramp value", field.low, field.high)
     points.append([iteration, weight])
   iterations = [point[0] for point in points]
   if iterations != sorted(set(iterations)):
     raise OverlayError("Ramp iterations must increase.")
   return points
+
+
+def _as_param_ramps(value: object, field: Field) -> list[dict]:
+  """Zero to sixteen unique scheduled parameters with knot lists."""
+  if not isinstance(value, list) or len(value) > _MAX_RAMPS:
+    raise OverlayError(f"The reward ramp needs at most {_MAX_RAMPS} parameters.")
+  catalog = {item["id"]: item for item in ramp_targets()}
+  seen: set[str] = set()
+  ramps: list[dict] = []
+  for item in value:
+    if not isinstance(item, dict):
+      raise OverlayError("Each ramp needs a target and knot points.")
+    target = item.get("target")
+    if not isinstance(target, str) or target not in catalog:
+      raise OverlayError("Choose a reward or hyperparam from the ramp list.")
+    if target in seen:
+      raise OverlayError(f"{catalog[target]['label']} is already on the ramp.")
+    seen.add(target)
+    entry = catalog[target]
+    knot_field = replace(
+      field,
+      label=str(entry["label"]),
+      low=float(entry["low"]),
+      high=float(entry["high"]),
+      whole=bool(entry.get("whole", False)),
+    )
+    ramps.append({"target": target, "knots": _as_knots(item.get("knots"), knot_field)})
+  return ramps
 
 
 def _as_number_list(value: object, field: Field, whole: bool) -> list:
@@ -1134,9 +1320,11 @@ def _put(tree: dict, path: Sequence[str], value: object) -> None:
 
 
 def _copy(value: object):
-  """Copy lists so a caller cannot mutate the field table."""
+  """Copy lists and dicts so a caller cannot mutate the field table."""
   if isinstance(value, list):
     return [_copy(item) for item in value]
+  if isinstance(value, dict):
+    return {key: _copy(item) for key, item in value.items()}
   return value
 
 
@@ -1352,9 +1540,20 @@ def _reward_fields() -> list[Field]:
     _note(
       "rewards",
       "Reward weights",
+      "Widths",
+      "A width is the kernel tolerance: larger treats a miss more like a hit. A CURRICULUM badge means the Curriculum tab ramp owns that value.",
+    ),
+    _num(
+      ("rewards", "cost_of_transport", "weight"),
+      "rewards",
+      "Reward weights",
       "Cost of transport",
-      "Cost of transport is set by the curriculum ramp, not a weight on this tab. A width is the kernel tolerance: larger treats a miss more like a hit.",
-    )
+      TEACHER_COT_WEIGHT,
+      _WEIGHT_STEP,
+      0,
+      20,
+      "Non-negative weight on the negative cost-of-transport term. The default curriculum ramp overrides this.",
+    ),
   ]
   hints = {
     ("nominal_ride_height", "target_height"): "Meters of torso clearance the ride-height kernel aims for.",
@@ -1381,21 +1580,21 @@ def _reward_fields() -> list[Field]:
 
 
 def _curriculum_fields() -> list[Field]:
-  """Ramp points, the column gate, and the row-promotion rule."""
-  knots = Field(
-    path=("curriculum", "knots"),
+  """Scheduled parameter ramps, the column gate, and the row-promotion rule."""
+  ramps = Field(
+    path=("curriculum", "ramps"),
     tab="curriculum",
     group="Reward ramp",
-    label="Cost of transport",
-    kind="knots",
-    default=[[int(iteration), float(weight)] for iteration, weight in DEFAULT_KNOTS],
+    label="Scheduled parameters",
+    kind="param_ramps",
+    default=_default_ramps(),
     low=0,
     high=20,
     step=0.001,
-    hint="Each point is a PPO iteration and the weight there. The line between two points is a ramp, so a rise starts at the earlier point. The last weight is held.",
+    hint="Add a reward or hyperparam, then edit its iteration points. The line between two points is a ramp. The last value is held. Remove a parameter to use its Rewards or Hyperparams tab value instead.",
   )
   return [
-    knots,
+    ramps,
     _whole_num(
       ("curriculum", "unlock_iteration"), "curriculum", "Terrain unlock",
       "Column unlock iteration", PHASE_A_END, 10, 0, 1_000_000,
@@ -1648,4 +1847,34 @@ def _all_fields() -> tuple[Field, ...]:
   return tuple(fields)
 
 
+def _ramp_target_from_field(field: Field) -> dict | None:
+  """One catalog entry for a numeric reward or hyperparam field."""
+  if field.kind not in ("float", "int") or not field.path:
+    return None
+  if field.path[0] == "rewards" and len(field.path) == 3:
+    target_id = ".".join(field.path)
+  elif (
+    field.path[0] == "hyperparams"
+    and len(field.path) == 2
+    and field.path[1] in _RAMP_HYPER_KEYS
+  ):
+    target_id = ".".join(field.path)
+  else:
+    return None
+  return {
+    "id": target_id,
+    "label": field.label,
+    "tab": field.tab,
+    "low": field.low,
+    "high": field.high,
+    "step": field.step,
+    "whole": field.whole,
+  }
+
+
 FIELDS = _all_fields()
+_RAMP_TARGETS = tuple(
+  item
+  for field in FIELDS
+  if (item := _ramp_target_from_field(field)) is not None
+)

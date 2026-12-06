@@ -30,7 +30,7 @@ Add a `RewardTermCfg` in the dict `_install_teacher_rewards` assigns to `cfg.rew
 
 Leave `command_name` and `SceneEntityCfg` on the config. Only floats the panel should edit belong in the overlay.
 
-A quantity that must be logged and must not enter the return goes in `cfg.metrics`, not `cfg.rewards`. It then needs no panel weight. Cost of transport stays a curriculum knot schedule. Do not add a second weight for it on the Rewards tab.
+A quantity that must be logged and must not enter the return goes in `cfg.metrics`, not `cfg.rewards`. It then needs no panel weight. Cost of transport already has a Rewards-tab weight and a default Curriculum ramp. Do not remove that weight field; schedule changes go through `curriculum.ramps`.
 
 Do not rename or remove an existing reward id. Presets and `overlay.json` use that string. A missing key in an old file is filled from the field default by `parse_overlay`.
 

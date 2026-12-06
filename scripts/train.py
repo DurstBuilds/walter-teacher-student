@@ -40,6 +40,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from walter_rl.panel.overlay import (
   OverlayError,
   apply_env,
+  apply_hyperparam_ramps,
   apply_ppo,
   assert_resume_layout,
   dated_run_folder,
@@ -136,11 +137,32 @@ def _learn(
       runner.current_learning_iteration,
       int(agent_cfg["num_steps_per_env"]),
     )
+  _attach_hyperparam_ramps(runner, applied)
   _attach_course_videos(runner, device, enabled=record_eval_video)
   print(f"[INFO] Training on {device}. Logs: {log_dir}")
   runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
   env.close()
   return log_dir
+
+
+def _attach_hyperparam_ramps(runner: OnPolicyRunner, overlay: dict) -> None:
+  """Apply scheduled hyperparams at the start of each PPO update."""
+  has_hyper = any(
+    str(item.get("target", "")).startswith("hyperparams.")
+    for item in overlay.get("curriculum", {}).get("ramps", [])
+  )
+  if not has_hyper:
+    return
+  state = {"iteration": int(runner.current_learning_iteration)}
+  original = runner.alg.update
+
+  def update():
+    apply_hyperparam_ramps(runner, overlay, state["iteration"])
+    result = original()
+    state["iteration"] += 1
+    return result
+
+  runner.alg.update = update
 
 
 def _attach_course_videos(
@@ -264,20 +286,20 @@ def _sync_teacher_schedule(
   iteration: int,
   steps_per_iter: int,
 ) -> None:
-  """Line the COT weight and column gate up with a resumed PPO iteration.
+  """Line scheduled rewards and the column gate up with a resumed PPO iteration.
 
   A new environment starts its step counter at zero. The schedule reads that
   counter, so a resumed run would otherwise drop back to phase A. The term
-  params carry a custom ramp when a config file set one.
+  params carry custom ramps when a config file set them.
   """
   from walter_rl.tasks.velocity.mdp.curriculums import (
     gate_phase_a_columns,
-    write_cot_weight,
+    write_scheduled_params,
   )
 
   env.common_step_counter = iteration * steps_per_iter
-  cot = env.event_manager.get_term_cfg("cot_weight")
-  write_cot_weight(env, **cot.params)
+  scheduled = env.event_manager.get_term_cfg("cot_weight")
+  write_scheduled_params(env, **scheduled.params)
   gate = env.curriculum_manager.get_term_cfg("terrain_columns")
   ids = torch.arange(env.num_envs, device=env.device)
   gate_phase_a_columns(env, ids, **gate.params)

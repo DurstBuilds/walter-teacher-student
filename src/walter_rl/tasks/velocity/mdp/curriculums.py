@@ -12,13 +12,25 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 
 from walter_rl.tasks.velocity.mdp.rewards import root_yaw
 from walter_rl.tasks.velocity.mdp.teacher_schedule import (
+  DEFAULT_KNOTS,
   DEFAULT_SPEED_BUMP_UNLOCK,
   PHASE_A_END,
   STEPS_PER_ITER,
-  cot_weight,
+  knot_value,
   learning_iteration,
   schedule_phase,
   terrain_columns_unlocked,
+)
+
+_COT_TARGET = "rewards.cost_of_transport.weight"
+_REWARD_PARAM_KEYS = (
+  "std",
+  "lin_std",
+  "ang_std",
+  "target_height",
+  "force_ref",
+  "speed",
+  "min_height",
 )
 
 if TYPE_CHECKING:
@@ -189,39 +201,105 @@ def gate_phase_a_columns(
 def log_teacher_schedule(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor,
+  ramps: list | None = None,
   knots: list | None = None,
   steps_per_iter: int = STEPS_PER_ITER,
 ) -> dict[str, float]:
-  """COT weight, phase, column mix, knee speed, crossings, and rollovers.
+  """Scheduled reward values, phase, column mix, crossings, and rollovers.
 
   Phase is encoded ``A=0``, ``B=1``, ``C=2``, ``D=3``. Column fractions are
   over every environment. Knee speed and bump crossings use the episode
-  that just ended.
+  that just ended. ``knots`` alone is treated as a cost-of-transport ramp.
   """
   env_ids = _env_ids(env, env_ids)
-  write_cot_weight(env, env_ids, knots=knots, steps_per_iter=steps_per_iter)
+  schedule = _normalize_ramps(ramps, knots)
+  write_scheduled_params(
+    env, env_ids, ramps=schedule, steps_per_iter=steps_per_iter
+  )
   iteration = learning_iteration(int(env.common_step_counter), steps_per_iter)
+  phase_knots = schedule[0]["knots"] if schedule else list(DEFAULT_KNOTS)
   result = {
-    "cot_weight": float(cot_weight(iteration, knots)),
-    "phase": _PHASE_CODE[schedule_phase(iteration, knots)],
+    "phase": _PHASE_CODE[schedule_phase(iteration, phase_knots)],
     "bump_crossings": _crossing_rate(env, env_ids),
     "rollover": _rollover_rate(env, env_ids),
   }
+  for ramp in schedule:
+    target = str(ramp["target"])
+    if not target.startswith("rewards."):
+      continue
+    result[_ramp_log_key(target)] = float(
+      knot_value(iteration, ramp["knots"])
+    )
   result.update(_column_population(env))
   return result
+
+
+def write_scheduled_params(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None = None,
+  ramps: list | None = None,
+  knots: list | None = None,
+  steps_per_iter: int = STEPS_PER_ITER,
+) -> None:
+  """Write scheduled reward weights and params for this learning iteration.
+
+  ``knots`` alone is treated as a cost-of-transport ramp for older configs.
+  """
+  del env_ids
+  iteration = learning_iteration(int(env.common_step_counter), steps_per_iter)
+  for ramp in _normalize_ramps(ramps, knots):
+    target = str(ramp["target"])
+    if not target.startswith("rewards."):
+      continue
+    value = float(knot_value(iteration, ramp["knots"]))
+    _write_reward_target(env, target, value)
 
 
 def write_cot_weight(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | None = None,
+  ramps: list | None = None,
   knots: list | None = None,
   steps_per_iter: int = STEPS_PER_ITER,
 ) -> None:
-  """Write the non-negative COT schedule weight onto the reward term."""
-  del env_ids
-  iteration = learning_iteration(int(env.common_step_counter), steps_per_iter)
-  weight = cot_weight(iteration, knots)
-  env.reward_manager.get_term_cfg("cost_of_transport").weight = weight
+  """Compatibility alias for :func:`write_scheduled_params`."""
+  write_scheduled_params(
+    env,
+    env_ids,
+    ramps=ramps,
+    knots=knots,
+    steps_per_iter=steps_per_iter,
+  )
+
+
+def _normalize_ramps(ramps: list | None, knots: list | None) -> list[dict]:
+  """Prefer ``ramps``; fall back to a single CoT ramp from ``knots``."""
+  if ramps is not None:
+    return list(ramps)
+  if knots is not None:
+    return [{"target": _COT_TARGET, "knots": knots}]
+  return [{"target": _COT_TARGET, "knots": list(DEFAULT_KNOTS)}]
+
+
+def _ramp_log_key(target: str) -> str:
+  """TensorBoard key for one scheduled reward target."""
+  if target == _COT_TARGET:
+    return "cot_weight"
+  return target.replace(".", "_")
+
+
+def _write_reward_target(env: ManagerBasedRlEnv, target: str, value: float) -> None:
+  """Set one reward weight or scalar param from a dotted target id."""
+  parts = target.split(".")
+  if len(parts) != 3 or parts[0] != "rewards":
+    return
+  _name, term_name, key = parts
+  term = env.reward_manager.get_term_cfg(term_name)
+  if key == "weight":
+    term.weight = value
+    return
+  if key in _REWARD_PARAM_KEYS:
+    term.params[key] = value
 
 
 def face_tile_forward(

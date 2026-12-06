@@ -426,6 +426,31 @@
     }
 
     .list-block { padding: 0.35rem 0 0.5rem; border-bottom: 1px solid var(--row-line); }
+    .ramp-block {
+      padding: 0.45rem 0 0.55rem;
+      border-bottom: 1px solid var(--row-line);
+    }
+    .ramp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.2rem;
+    }
+    .ramp-head .row-label { color: var(--hot); }
+    .ramp-points { display: flex; flex-direction: column; gap: 0.15rem; }
+    .curriculum-badge {
+      letter-spacing: 0.12em;
+      font-size: 0.72rem;
+      color: var(--hot);
+      text-shadow: 0 0 8px var(--glow-soft);
+      white-space: nowrap;
+    }
+    .row.is-curriculum .stepper,
+    .row.is-curriculum .pair {
+      opacity: 0.45;
+      pointer-events: none;
+    }
     .widths { display: flex; flex-direction: column; gap: 0.3rem; margin-top: 0.3rem; }
     .bump-grid { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.3rem; }
     .bump-grid input { width: 4.4rem; }
@@ -1341,6 +1366,7 @@
       if (field.kind === "slide") return renderSlide(field);
       if (field.kind === "bool") return renderBool(field);
       if (field.kind === "range") return renderRange(field);
+      if (field.kind === "param_ramps") return renderParamRamps(field);
       if (field.kind === "knots") return renderKnots(field);
       if (field.kind === "float_list" || field.kind === "int_list") return renderList(field);
       return renderNumber(field);
@@ -1426,7 +1452,19 @@
     function renderNumber(field) {
       const row = document.createElement("div");
       row.className = "row";
-      row.append(labelSpan(field.label));
+      const overridden = isCurriculumTarget(field.path);
+      if (overridden) row.classList.add("is-curriculum");
+      const label = labelSpan(field.label);
+      if (overridden) {
+        const wrap = document.createElement("div");
+        wrap.style.display = "flex";
+        wrap.style.flexDirection = "column";
+        wrap.style.gap = "0.15rem";
+        wrap.append(label, curriculumBadge());
+        row.append(wrap);
+      } else {
+        row.append(label);
+      }
       const controls = document.createElement("div");
       controls.className = "stepper";
       const term = rewardPlotTerm(field);
@@ -1436,6 +1474,22 @@
       }));
       row.append(controls);
       return withHint(row, field);
+    }
+
+    /** Compact mark that the Curriculum tab owns this value. */
+    function curriculumBadge() {
+      const node = document.createElement("span");
+      node.className = "curriculum-badge";
+      node.textContent = "CURRICULUM";
+      return node;
+    }
+
+    /** True when this field path is listed under curriculum.ramps. */
+    function isCurriculumTarget(path) {
+      if (!path || !path.length) return false;
+      const target = path.join(".");
+      const ramps = getPath(state.values, ["curriculum", "ramps"]) || [];
+      return ramps.some((item) => item && item.target === target);
     }
 
     /** Reward name when this row is a weight that has a shape plot. */
@@ -1488,7 +1542,195 @@
       return withHint(row, field);
     }
 
-    /** Cost-of-transport points, with add and remove. */
+    /** Scheduled reward and hyperparam ramps, with add and remove. */
+    function renderParamRamps(field) {
+      const wrap = document.createElement("div");
+      const ramps = getPath(state.values, field.path) || [];
+      const catalog = rampTargetMap();
+      if (ramps.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "note";
+        empty.textContent = "No parameters are on the ramp. Static Rewards and Hyperparams values apply.";
+        wrap.append(empty);
+      }
+      ramps.forEach((ramp, rampIndex) => {
+        wrap.append(renderRampBlock(field, ramp, rampIndex, catalog));
+      });
+      wrap.append(addParamRow(field, catalog));
+      return withHint(wrap, field);
+    }
+
+    /** One scheduled parameter: label, remove, knot rows, and + POINT. */
+    function renderRampBlock(field, ramp, rampIndex, catalog) {
+      const block = document.createElement("div");
+      block.className = "ramp-block";
+      const entry = catalog[ramp.target] || {
+        label: ramp.target,
+        low: field.min,
+        high: field.max,
+        step: field.step,
+        whole: false,
+      };
+      const head = document.createElement("div");
+      head.className = "ramp-head";
+      head.append(labelSpan(entry.label));
+      const removeParam = document.createElement("button");
+      removeParam.type = "button";
+      removeParam.className = "text-btn";
+      removeParam.textContent = "X";
+      removeParam.setAttribute("aria-label", "Remove " + entry.label);
+      removeParam.addEventListener("click", () => {
+        const copy = cloneRamps(field);
+        copy.splice(rampIndex, 1);
+        setPath(state.values, field.path, copy);
+        changed();
+        renderFields();
+      });
+      head.append(removeParam);
+      block.append(head);
+      const valueField = rampValueField(field, entry);
+      const points = document.createElement("div");
+      points.className = "ramp-points";
+      const knots = ramp.knots || [];
+      knots.forEach((pair, index) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.append(stepper(
+          iterationField(field),
+          pair[0],
+          (value) => writeRampKnot(field, rampIndex, index, 0, value),
+        ));
+        row.append(stepper(
+          valueField,
+          pair[1],
+          (value) => writeRampKnot(field, rampIndex, index, 1, value),
+        ));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "text-btn";
+        remove.textContent = "X";
+        remove.disabled = knots.length <= 2;
+        remove.addEventListener("click", () => {
+          const copy = cloneRamps(field);
+          copy[rampIndex].knots.splice(index, 1);
+          setPath(state.values, field.path, copy);
+          changed();
+          renderFields();
+        });
+        row.append(remove);
+        points.append(row);
+      });
+      block.append(points);
+      const add = document.createElement("button");
+      add.type = "button";
+      add.className = "text-btn";
+      add.textContent = "+ POINT";
+      add.disabled = knots.length >= 8;
+      add.addEventListener("click", () => {
+        const copy = cloneRamps(field);
+        const list = copy[rampIndex].knots;
+        const last = list[list.length - 1];
+        list.push([last[0] + 100, last[1]]);
+        setPath(state.values, field.path, copy);
+        changed();
+        renderFields();
+      });
+      block.append(add);
+      return block;
+    }
+
+    /** Dropdown of unused catalog targets, then + PARAM. */
+    function addParamRow(field, catalog) {
+      const row = document.createElement("div");
+      row.className = "add-row";
+      const used = new Set((getPath(state.values, field.path) || []).map((item) => item.target));
+      const available = (state.schema.ramp_targets || []).filter((item) => !used.has(item.id));
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "Parameter to add to the curriculum");
+      if (available.length === 0) {
+        const option = document.createElement("option");
+        option.textContent = "All parameters are scheduled";
+        select.append(option);
+        select.disabled = true;
+      } else {
+        for (const item of available) {
+          const option = document.createElement("option");
+          option.value = item.id;
+          option.textContent = item.label.toUpperCase() + " (" + item.tab.toUpperCase() + ")";
+          select.append(option);
+        }
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "text-btn";
+      button.textContent = "+ PARAM";
+      button.disabled = available.length === 0;
+      button.addEventListener("click", () => {
+        if (!select.value) return;
+        const entry = catalog[select.value];
+        const copy = cloneRamps(field);
+        const seed = rampSeedValue(select.value, entry);
+        copy.push({
+          target: select.value,
+          knots: [[0, seed], [300, seed]],
+        });
+        setPath(state.values, field.path, copy);
+        changed();
+        renderFields();
+      });
+      row.append(select, button);
+      return row;
+    }
+
+    /** Deep-copy the ramps list for an edit. */
+    function cloneRamps(field) {
+      return (getPath(state.values, field.path) || []).map((item) => ({
+        target: item.target,
+        knots: (item.knots || []).map((pair) => pair.slice()),
+      }));
+    }
+
+    /** Catalog keyed by target id. */
+    function rampTargetMap() {
+      const map = {};
+      for (const item of state.schema.ramp_targets || []) map[item.id] = item;
+      return map;
+    }
+
+    /** Stepper bounds for one ramp's value column. */
+    function rampValueField(field, entry) {
+      return {
+        ...field,
+        label: entry.label,
+        kind: entry.whole ? "int" : "float",
+        step: entry.step != null ? entry.step : field.step,
+        min: entry.low != null ? entry.low : field.min,
+        max: entry.high != null ? entry.high : field.max,
+        whole: Boolean(entry.whole),
+      };
+    }
+
+    /** Starting knot value from the tab, else the catalog default. */
+    function rampSeedValue(targetId, entry) {
+      const path = targetId.split(".");
+      const current = getPath(state.values, path);
+      if (typeof current === "number" && Number.isFinite(current)) return current;
+      const field = (state.schema.fields || []).find(
+        (item) => (item.path || []).join(".") === targetId,
+      );
+      if (field && typeof field.default === "number") return field.default;
+      return entry && entry.whole ? 0 : 0;
+    }
+
+    /** Write one coordinate of one knot on one ramp. */
+    function writeRampKnot(field, rampIndex, knotIndex, half, value) {
+      const copy = cloneRamps(field);
+      copy[rampIndex].knots[knotIndex][half] = value;
+      setPath(state.values, field.path, copy);
+      changed();
+    }
+
+    /** Legacy single-ramp knots editor kept for older schema drafts. */
     function renderKnots(field) {
       const block = document.createElement("div");
       block.className = "list-block";
@@ -1531,7 +1773,7 @@
       return withHint(block, field);
     }
 
-    /** Iteration half of a ramp point. The weight half uses the field step. */
+    /** Iteration half of a ramp point. The value half uses the field step. */
     function iterationField(field) {
       return { ...field, kind: "int", step: 10, min: 0, max: 1000000, whole: true };
     }

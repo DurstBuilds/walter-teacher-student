@@ -50,7 +50,7 @@ from walter_rl.tasks.velocity.mdp.curriculums import (
   latch_spawn_yaw,
   log_teacher_schedule,
   terrain_levels_with_bump_gate,
-  write_cot_weight,
+  write_scheduled_params,
 )
 from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
   DEFAULT_ACTION_SPACE,
@@ -132,7 +132,7 @@ TEACHER_TORSO_CONTACT_FORCE_REF_N = 25.0
 TEACHER_SLIP_WEIGHT = -0.5
 TEACHER_BODY_ROLL_WEIGHT = -2.0
 TEACHER_WHEEL_COLLISION_WEIGHT = -1.0
-TEACHER_COT_WEIGHT = 0.0  # Scheduled via curriculum; base registration weight.
+TEACHER_COT_WEIGHT = 0.0  # Default weight; the panel curriculum ramp overrides when listed.
 TEACHER_RIDE_HEIGHT_WEIGHT = 0.2
 # Raw tumble action, capped at the spin threshold, while stalled on a climb.
 TEACHER_TUMBLE_CLIMB_WEIGHT = 0.15
@@ -1369,7 +1369,7 @@ def _install_teacher_events(cfg: ManagerBasedRlEnvCfg) -> None:
     mode="reset",
   )
   cfg.events["cot_weight"] = EventTermCfg(
-    func=write_cot_weight,
+    func=write_scheduled_params,
     mode="step",
   )
   _order_teacher_events(cfg)

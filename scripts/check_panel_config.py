@@ -62,7 +62,10 @@ def main() -> None:
 def _defaults_match_code() -> None:
   """A default overlay must reproduce the built-in schedule and weights."""
   overlay = default_overlay()
-  knots = overlay["curriculum"]["knots"]
+  ramps = overlay["curriculum"]["ramps"]
+  if len(ramps) != 1 or ramps[0]["target"] != "rewards.cost_of_transport.weight":
+    raise SystemExit("Default curriculum ramp is not cost of transport alone.")
+  knots = ramps[0]["knots"]
   if overlay["rewards"]["track_linear_velocity"]["weight"] != TEACHER_FORWARD_TRACK_WEIGHT:
     raise SystemExit("Default forward weight drifted from the teacher constant.")
   for iteration in (0, 100, 299, 300, 900, 1499, 1500, 2000, 2999, 3000, 4000):
@@ -134,13 +137,14 @@ def _edit_changes_only_its_fields() -> None:
   """One weight and one knot must not move the other reward or the friction."""
   overlay = default_overlay()
   overlay["rewards"]["track_linear_velocity"]["weight"] = 3.5
-  overlay["curriculum"]["knots"][-1][1] = 0.4
+  overlay["curriculum"]["ramps"][0]["knots"][-1][1] = 0.4
   cfg = walter_fs_privileged_teacher_env_cfg(play=False)
   apply_env(cfg, overlay)
   forward = cfg.rewards["track_linear_velocity"].weight
   yaw = cfg.rewards["track_angular_velocity"].weight
   friction = tuple(cfg.events["wheel_friction"].params["ranges"])
-  knots = cfg.events["cot_weight"].params["knots"]
+  ramps = cfg.events["cot_weight"].params["ramps"]
+  knots = ramps[0]["knots"]
   if forward != 3.5:
     raise SystemExit(f"Forward weight is {forward}, expected 3.5.")
   if yaw != TEACHER_YAW_TRACK_WEIGHT:
@@ -149,8 +153,14 @@ def _edit_changes_only_its_fields() -> None:
     raise SystemExit(f"Friction changed to {friction}.")
   if knots[-1][1] != 0.4 or cot_weight(3000, knots) != 0.4:
     raise SystemExit("The last cost-of-transport knot did not become 0.4.")
-  if cfg.curriculum["teacher_schedule"].params["knots"][-1][1] != 0.4:
+  if cfg.curriculum["teacher_schedule"].params["ramps"][0]["knots"][-1][1] != 0.4:
     raise SystemExit("The curriculum log is not using the edited ramp.")
+  legacy = default_overlay()
+  legacy["curriculum"] = dict(legacy["curriculum"])
+  legacy["curriculum"]["knots"] = legacy["curriculum"].pop("ramps")[0]["knots"]
+  migrated = parse_overlay(legacy)
+  if migrated["curriculum"]["ramps"][0]["target"] != "rewards.cost_of_transport.weight":
+    raise SystemExit("Legacy curriculum.knots did not migrate to a CoT ramp.")
 
 
 def _bad_names_rejected() -> None:
