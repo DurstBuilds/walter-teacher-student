@@ -87,6 +87,60 @@ def non_finite_root(
   return ~(pose_ok & vel_ok)
 
 
+# Skip the same two post-reset steps as ``terrain_edge_reached``. The root
+# pose can still be the pre-reset position on those steps.
+_TILE_EDGE_SETTLE_STEPS = 2
+
+
+def left_spawn_tile(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """True once the root leaves the tile selected at the last reset.
+
+  Tumble rewards and the curriculum read that spawn column. They do not
+  follow the body onto a neighbor, so this ends the episode before the
+  height scan and the reward describe different ground. A plane has no tiles.
+  """
+  corners = _spawn_tile_corners(env)
+  if corners is None:
+    return torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+  asset: Entity = env.scene[asset_cfg.name]
+  root = asset.data.root_link_pos_w[:, :2]
+  x0, y0, x1, y1 = corners
+  outside = (root[:, 0] < x0) | (root[:, 0] > x1) | (root[:, 1] < y0) | (root[:, 1] > y1)
+  settled = env.episode_length_buf > _TILE_EDGE_SETTLE_STEPS
+  return outside & settled
+
+
+def _spawn_tile_corners(
+  env: ManagerBasedRlEnv,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+  """World-frame min and max corners of each env's spawn tile.
+
+  The corner matches ``TerrainGenerator._get_sub_terrain_position``: row
+  steps along x, column steps along y, and the grid is centered on the origin.
+  """
+  terrain = getattr(env.scene, "terrain", None)
+  generator = getattr(getattr(terrain, "cfg", None), "terrain_generator", None)
+  origins = getattr(terrain, "terrain_origins", None)
+  levels = getattr(terrain, "terrain_levels", None)
+  kinds = getattr(terrain, "terrain_types", None)
+  if terrain is None or generator is None or origins is None:
+    return None
+  if terrain.cfg.terrain_type != "generator":
+    return None
+  if not isinstance(levels, torch.Tensor) or not isinstance(kinds, torch.Tensor):
+    return None
+  num_rows, num_cols = origins.shape[:2]
+  size_x, size_y = float(generator.size[0]), float(generator.size[1])
+  row = levels.to(dtype=origins.dtype)
+  col = kinds.to(dtype=origins.dtype)
+  x0 = -num_rows * size_x * 0.5 + row * size_x
+  y0 = -num_cols * size_y * 0.5 + col * size_y
+  return x0, y0, x0 + size_x, y0 + size_y
+
+
 def joint_pos_sincos(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,

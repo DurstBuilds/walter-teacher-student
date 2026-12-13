@@ -117,7 +117,11 @@ def _level_stats(env) -> dict[str, torch.Tensor]:
 
 _BUMP_COLUMNS = ("speed_bump_round", "speed_bump_square")
 _EASY_COLUMNS = ("flat", "wave")
-_FACE_COLUMNS = _BUMP_COLUMNS + ("pyramid_stairs", "pyramid_stairs_inv")
+_FACE_COLUMNS = _BUMP_COLUMNS + (
+  "pyramid_stairs",
+  "pyramid_stairs_inv",
+  "terrace_stairs",
+)
 _PHASE_CODE = {"A": 0.0, "B": 1.0, "C": 2.0, "D": 3.0}
 _ASSIGNED_TYPES = "_teacher_assigned_types"
 _TERRAIN_GATE_RESTORED = "_teacher_terrain_gate_restored"
@@ -307,10 +311,10 @@ def face_tile_forward(
   env_ids: torch.Tensor,
   asset_cfg: SceneEntityCfg = _DEFAULT_SCENE_CFG,
 ) -> None:
-  """Aim bump and stair spawns along tile +x.
+  """Aim bump, stair, and terrace spawns along tile +x.
 
   ``reset_base`` draws yaw from a full turn. Tiles are axis-aligned, so yaw
-  0 is the tile +x that meets the bumps and stairs head-on. Flat and wave
+  0 is the tile +x that meets the bumps, stairs, and terrace head-on. Flat and wave
   keep the sampled yaw.
   """
   env_ids = _env_ids(env, env_ids)

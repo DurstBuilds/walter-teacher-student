@@ -19,7 +19,9 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.viewer import NativeMujocoViewer
 
 from walter_rl.panel.overlay import (
+  OverlayError,
   apply_playback_rewards,
+  apply_playback_terrain,
   install_checkpoint_policy,
   read_active,
 )
@@ -71,7 +73,11 @@ def _checkpoint_policy(
   overlay, warning = read_active(repo_root())
   if warning:
     print(warning, flush=True)
-  apply_playback_rewards(cfg, overlay)
+  try:
+    apply_playback_terrain(cfg, overlay)
+    apply_playback_rewards(cfg, overlay)
+  except OverlayError as exc:
+    raise SystemExit(str(exc)) from exc
   env = ManagerBasedRlEnv(cfg, device=device)
   wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg["clip_actions"])
   runner = OnPolicyRunner(wrapped, agent_cfg, log_dir=None, device=device)

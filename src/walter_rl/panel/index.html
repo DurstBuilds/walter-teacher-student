@@ -647,13 +647,13 @@
       </div>
       <div class="fields" id="fields"></div>
       <form class="presets" id="preset-form">
-        <input id="preset-name" maxlength="64" placeholder="PRESET NAME" aria-label="Preset name" autocomplete="off">
+        <input id="preset-name" maxlength="75" placeholder="DATE AND RUN NAME" aria-label="Preset name" autocomplete="off">
         <div class="preset-actions">
           <button class="text-btn" id="preset-save" type="submit">SAVE</button>
           <select id="preset-list" aria-label="Saved presets"></select>
           <button class="text-btn" id="preset-load" type="button">LOAD</button>
         </div>
-        <p class="fine">Letters, numbers, _ and -. Saves this tab only.</p>
+        <p class="fine">Blank uses today's date and the run name. Letters, numbers, _ and -. Saves this tab only.</p>
       </form>
     </section>
 
@@ -743,6 +743,7 @@
     let appearanceTimer = 0;
     let applyingFold = false;
     // Knee tumble saturates at this raw action. Eight wheels make 28 pairs.
+    const TUMBLE_THRESHOLD = 2;
     const WHEEL_PAIR_COUNT = 28;
 
     /** Kernel widths on each side of a gaussian, enough for the tails to meet the baseline. */
@@ -865,12 +866,26 @@
         note: (p) => `weight × (1 − exp(−speed / ${formatTick(p.speed)})). Ceils near the weight. Needs a positive forward command on a bump, stairs, or cubes, and a scan span of at least ${formatTick(p.min_height)} m`,
         sample: (x, p) => p.weight * (1 - Math.exp(-Math.max(x, 0) / Math.max(Number(p.speed) || 0, 1e-6))),
       },
+      predictive_tumble: {
+        title: "PREDICTIVE TUMBLE",
+        xLabel: "TUMBLE ACTION",
+        domain: [-1, 4],
+        note: (p) => `weight × action, capped at 3. On while the forward command is at least 0.2 m/s and the scan ahead of the torso has an upward step of at least ${formatTick(p.step_radii)} wheel radii. Downward steps stay at 0`,
+        sample: (x, p) => p.weight * Math.min(x, 3),
+      },
       flat_tumble: {
         title: "FLAT TUMBLE",
         xLabel: "TUMBLE ACTION",
         domain: [-4, 4],
-        note: "weight × |action| on flat, wave, and rough columns",
+        note: (p) => `weight × |action| on every terrain when the scan span is under ${formatTick(p.min_height)} m. Waves ignore the scan. A taller object elsewhere returns 0`,
         sample: (x, p) => p.weight * Math.abs(x),
+      },
+      tumble_switch: {
+        title: "TUMBLE SWITCH",
+        xLabel: "TUMBLE ACTION",
+        domain: [-2, 6],
+        note: "weight when this action is above 2 and the previous action was not. Staying on the same side of the threshold is 0. Crossing every step pays the weight every step",
+        sample: (x, p) => (x > TUMBLE_THRESHOLD ? p.weight : 0),
       },
       stand_still: {
         title: "STAND STILL",
@@ -2019,23 +2034,36 @@
       }
     }
 
-    /** Store this tab under the typed name. */
-    async function savePreset() {
-      const name = $("preset-name").value.trim();
-      if (!name) {
-        showError("Name the preset.");
-        return;
+    /** Folder a train click would create: YYYY-MM-DD_name, or YYYY-MM-DD_HH-MM when the run name is blank. */
+    function trainingFolderName(runName) {
+      const now = new Date();
+      const part = (value) => String(value).padStart(2, "0");
+      const date = [now.getFullYear(), part(now.getMonth() + 1), part(now.getDate())].join("-");
+      const suffix = runName.trim();
+      if (!suffix) {
+        const clock = [part(now.getHours()), part(now.getMinutes())].join("-");
+        return `${date}_${clock}`;
       }
+      return `${date}_${suffix}`;
+    }
+
+    /** Store this tab. A blank name uses the folder a train click would create. */
+    async function savePreset() {
+      const typed = $("preset-name").value.trim();
+      const name = typed || trainingFolderName($("run-name").value);
       try {
         const payload = await postJson("/api/presets", {
           tab: state.tab,
           name,
+          run_name: $("run-name").value.trim(),
           values: state.values,
         });
         state.values = payload.values;
         state.presets = payload.presets;
         fillPresets();
-        $("preset-list").value = name;
+        const saved = payload.name || name;
+        $("preset-name").value = saved;
+        $("preset-list").value = saved;
         showError("");
       } catch (error) {
         showError(error.message);

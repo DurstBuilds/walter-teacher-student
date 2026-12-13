@@ -59,6 +59,7 @@ from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
 from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityActionCfg
 from walter_rl.tasks.velocity.mdp.course import course_generator_cfg
 from walter_rl.tasks.velocity.mdp.speed_bump import BoxSpeedBumpCfg, HfSpeedBumpRoundCfg
+from walter_rl.tasks.velocity.mdp.terrace_stairs import TerraceStairsCfg
 from walter_rl.assets.walter_fs.walter_constants import (
   HIP_ACTION_SCALE,
   HIP_COMMAND_CLIP_FRONT,
@@ -71,6 +72,8 @@ from walter_rl.assets.walter_fs.walter_constants import (
 from walter_rl.tasks.velocity.mdp import (
   CLIMB_PROGRESS_MIN_HEIGHT,
   CLIMB_PROGRESS_SPEED,
+  PREDICTIVE_TUMBLE_COMMAND_MIN,
+  PREDICTIVE_TUMBLE_STEP_RADII,
   TUMBLE_CLIMB_COMMAND_MIN,
   TUMBLE_CLIMB_STALL_SPEED,
   action_rate_l2,
@@ -91,6 +94,7 @@ from walter_rl.tasks.velocity.mdp import (
   hip_inward,
   hip_pose,
   joint_pos_sincos,
+  left_spawn_tile,
   limb_torque_l2,
   mechanical_power,
   motor_torques,
@@ -98,6 +102,7 @@ from walter_rl.tasks.velocity.mdp import (
   non_finite_root,
   orientation_error,
   physics_parameters,
+  predictive_tumble,
   shin_level,
   stand_still,
   stuck,
@@ -105,6 +110,7 @@ from walter_rl.tasks.velocity.mdp import (
   track_body_forward,
   track_yaw_rate,
   tumble_climb,
+  tumble_switch,
   wheel_contact_flags,
   wheel_contact_force,
   wheel_contact_fraction,
@@ -136,14 +142,18 @@ TEACHER_COT_WEIGHT = 0.0  # Default weight; the panel curriculum ramp overrides 
 TEACHER_RIDE_HEIGHT_WEIGHT = 0.2
 # Raw tumble action, capped at the spin threshold, while stalled on a climb.
 TEACHER_TUMBLE_CLIMB_WEIGHT = 0.15
+# Raw tumble action, capped at 3, while the scan shows an upward step.
+TEACHER_PREDICTIVE_TUMBLE_WEIGHT = 0.15
 # m/s along the spawn heading while tumbling on a bump, stairs, or cubes.
 TEACHER_CLIMB_PROGRESS_WEIGHT = 2.0
 # Mean squared hip angle from the thigh-down T-pose.
 TEACHER_HIP_POSE_WEIGHT = -0.5
 # Mean squared world shin angle from the T-pose horizontal.
 TEACHER_SHIN_LEVEL_WEIGHT = -0.1
-# Absolute tumble action on flat, wave, and rough columns.
+# Absolute tumble action when the scan sees no tall object, and always on waves.
 TEACHER_FLAT_TUMBLE_WEIGHT = -0.5
+# 1 when the tumble action crosses the spin threshold. Chatter pays every step.
+TEACHER_TUMBLE_SWITCH_WEIGHT = -0.5
 # Sum of absolute actions while linear and yaw commands are both zero.
 TEACHER_STAND_STILL_WEIGHT = -0.1
 TEACHER_STUCK_WEIGHT = -10.0  # 1 while commanded forward and barely moving.
@@ -636,6 +646,8 @@ _ROUGH_TRAIN_PROPORTIONS = {
 # Four fifths of the preset cube-field height is the hard row. Easier rows
 # keep the same linear ramp, so they land at 0, 1/3, and 2/3 of that cap.
 _CUBE_FIELD_HEIGHT_SCALE = 4.0 / 5.0
+# Side of one cube cell. The panel writes this length directly.
+_CUBE_FIELD_WIDTH_M = 0.4
 # The generator turns this into a 1.6 m flat apron. The head wheels sit 0.64 m
 # ahead of the root and the tail 0.32 m behind, so the stock 0.4 m apron
 # cannot hold an approach without standing in the cubes or the next tile.
@@ -843,6 +855,7 @@ def walter_fs_privileged_teacher_env_cfg(
   _install_teacher_curriculum(cfg)
   # A belly or head bump is a reward penalty. It does not end the episode.
   cfg.terminations.pop("torso_contact", None)
+  _install_tile_timeout(cfg)
   # Live worlds sit near 12 contacts. 64 covers a fall on every wheel and
   # bump without the 256-wide contact buffers the solver still allocates.
   cfg.sim.nconmax = 64
@@ -897,7 +910,7 @@ def _install_teacher_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
     size=_TEACHER_TILE_SIZE,
     border_width=20.0,
     num_rows=_TEACHER_ROWS,
-    num_cols=8,
+    num_cols=9,
     curriculum=True,
     sub_terrains=_teacher_sub_terrains(),
     add_lights=True,
@@ -919,7 +932,7 @@ def _install_velocity_ceilings(cfg: ManagerBasedRlEnvCfg) -> None:
 
 
 def _teacher_sub_terrains() -> dict:
-  """Flat, waves, both speed bumps, stairs, and the rough-training cubes."""
+  """Flat, waves, both speed bumps, stairs, the terrace, and the rough-training cubes."""
   rough = replace(random_rough(proportion=1.0), scale_with_difficulty=True)
   return {
     "flat": flat(proportion=1.0),
@@ -940,6 +953,10 @@ def _teacher_sub_terrains() -> dict:
     "pyramid_stairs_inv": pyramid_stairs_inv(
       proportion=1.0, step_height_range=_ROUGH_TRAIN_STAIR_HEIGHT
     ),
+    "terrace_stairs": TerraceStairsCfg(
+      proportion=1.0,
+      step_height_range=_ROUGH_TRAIN_STAIR_HEIGHT,
+    ),
     "random_rough": rough,
     "random_grid": _teacher_cube_grid(),
   }
@@ -953,6 +970,7 @@ def _teacher_cube_grid():
     grid,
     platform_width=2.0,
     border_width=1.0,
+    grid_width=_CUBE_FIELD_WIDTH_M,
     grid_height_range=(low, low + (high - low) * _CUBE_FIELD_HEIGHT_SCALE),
   )
 
@@ -1251,6 +1269,16 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
         "asset_cfg": robot,
       },
     ),
+    "predictive_tumble": RewardTermCfg(
+      func=predictive_tumble,
+      weight=TEACHER_PREDICTIVE_TUMBLE_WEIGHT,
+      params={
+        "command_name": "twist",
+        "step_radii": PREDICTIVE_TUMBLE_STEP_RADII,
+        "command_min": PREDICTIVE_TUMBLE_COMMAND_MIN,
+        "sensor_name": "privileged_height_scan",
+      },
+    ),
     "climb_progress": RewardTermCfg(
       func=climb_progress,
       weight=TEACHER_CLIMB_PROGRESS_WEIGHT,
@@ -1280,6 +1308,14 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
     "flat_tumble": RewardTermCfg(
       func=flat_tumble,
       weight=TEACHER_FLAT_TUMBLE_WEIGHT,
+      params={
+        "min_height": CLIMB_PROGRESS_MIN_HEIGHT,
+        "sensor_name": "privileged_height_scan",
+      },
+    ),
+    "tumble_switch": RewardTermCfg(
+      func=tumble_switch,
+      weight=TEACHER_TUMBLE_SWITCH_WEIGHT,
     ),
     "stand_still": RewardTermCfg(
       func=stand_still,
@@ -1499,13 +1535,26 @@ def _install_teacher_curriculum(cfg: ManagerBasedRlEnvCfg) -> None:
   }
 
 
+def _install_tile_timeout(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Reset when the root leaves its spawn tile, and count that as a timeout.
+
+  Playback removes this. The viewer is meant to keep running after the robot
+  leaves the tile.
+  """
+  cfg.terminations["left_spawn_tile"] = TerminationTermCfg(
+    func=left_spawn_tile,
+    time_out=True,
+  )
+
+
 def _apply_teacher_play(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Infinite episode and a random tile. Falls still reset the viewer."""
+  """No episode clock and a random tile. Leaving the tile does not reset."""
   cfg.episode_length_s = int(1e9)
   cfg.observations["proprio"].enable_corruption = False
   cfg.events.pop("push_robot", None)
   cfg.curriculum = {}
   cfg.terminations.pop("out_of_terrain_bounds", None)
+  cfg.terminations.pop("left_spawn_tile", None)
   _insert_event_before(
     cfg,
     "randomize_terrain",

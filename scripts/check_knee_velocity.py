@@ -20,6 +20,7 @@ from mjlab.utils.lab_api.math import wrap_to_pi
 from walter_rl.assets.walter_fs.walter_constants import (
   KNEE_POSE_STIFFNESS,
   KNEE_TUMBLE_COAST_SPEED,
+  KNEE_TUMBLE_SETTLE_TOL,
   KNEE_TUMBLE_THRESHOLD,
   KNEE_VELOCITY_ACTION_SCALE,
   KNEE_VELOCITY_GAIN,
@@ -31,7 +32,8 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
 from walter_rl.tasks.velocity.mdp.knee_actions import (
   AbsoluteKneeSinAction,
   KneeTumbleAction,
-  _crossed_command,
+  _approaching_command,
+  _wrap_to_pi,
   nearest_knee_target,
 )
 from walter_rl.tasks.velocity.mdp.speed_bump import HfSpeedBumpRoundCfg
@@ -119,7 +121,8 @@ def _print_command_summary(env: ManagerBasedRlEnv) -> None:
   )
   print(
     f"knee tumble [8] -> shared speed when raw > {KNEE_TUMBLE_THRESHOLD:g}, "
-    f"then {KNEE_TUMBLE_COAST_SPEED:g} rad/s until hip + knee crosses the command or command + 180° -> "
+    f"then {KNEE_TUMBLE_COAST_SPEED:g} rad/s while the shin is more than "
+    f"{KNEE_TUMBLE_SETTLE_TOL:g} rad short of the command; past the command the pose locks -> "
     f"(raw - {KNEE_TUMBLE_THRESHOLD:g}) * {KNEE_VELOCITY_ACTION_SCALE:g} rad/s"
   )
   print(
@@ -212,7 +215,7 @@ def _assert_hip_speed_feedforward(env: ManagerBasedRlEnv) -> None:
 
 
 def _assert_coast(env: ManagerBasedRlEnv) -> None:
-  """Below the threshold, keep +coast rad/s until the shin crosses the command."""
+  """Below the threshold, coast only while the shin is still short of the command."""
   tumble = env.action_manager.get_term("knee_tumble")
   knee = env.action_manager.get_term("knee_pos")
   action = torch.zeros(1, env.action_manager.total_action_dim, device=env.device)
@@ -221,29 +224,61 @@ def _assert_coast(env: ManagerBasedRlEnv) -> None:
   if bool(tumble._engaged[0]):
     raise SystemExit("Tumble engaged at the threshold.")
   action[0, 8] = KNEE_TUMBLE_THRESHOLD + 1.0
-  for _ in range(40):
-    env.step(action)
+  env.step(action)
   if not bool(tumble._fast[0]):
     raise SystemExit("Tumble did not engage one unit above the threshold.")
   _assert_speed(env, knee, KNEE_VELOCITY_ACTION_SCALE)
-  action[0, 8] = 0.0
-  env.step(action)
+  _release_when(env, action, tumble, _comfortably_short, "short of the command")
   if not bool(tumble._coasting[0].any()):
     raise SystemExit("Knees did not coast after the tumble action fell through 2.")
   _assert_coasting_speed(env, tumble, knee)
-  _assert_cross_rule()
+  action[0, 8] = KNEE_TUMBLE_THRESHOLD + 1.0
+  _release_when(env, action, tumble, _past_command, "past the command")
+  shifted = _command_shift(tumble)[0]
+  if bool((tumble._coasting[0] & (shifted > 0.0)).any()):
+    raise SystemExit("A knee past the command kept tumbling.")
+  _assert_settle_rule()
 
 
-def _assert_cross_rule() -> None:
-  """Forward steps through the command and command + 180° end the coast."""
-  prev = torch.tensor([-0.55, 0.2, 2.59, -2.69])
-  shin = torch.tensor([-0.45, 0.4, 2.69, 2.59])
-  target = torch.full((4,), -0.5)
-  have = torch.ones(4, dtype=torch.bool)
-  coast = torch.ones(4, dtype=torch.bool)
-  crossed = _crossed_command(prev, shin, target, have, coast)
-  if crossed.tolist() != [True, False, True, False]:
-    raise SystemExit(f"Command crossing was {crossed.tolist()}.")
+def _release_when(env, action, tumble, ready, description: str) -> None:
+  """Spin until ``ready``, then drop the tumble action for one step."""
+  action = action.clone()
+  action[0, 8] = KNEE_TUMBLE_THRESHOLD + 1.0
+  for _ in range(400):
+    env.step(action)
+    if bool(ready(_command_shift(tumble)[0]).any()):
+      action[0, 8] = 0.0
+      env.step(action)
+      return
+  raise SystemExit(f"Knees never got {description} during the tumble.")
+
+
+def _comfortably_short(shifted: torch.Tensor) -> torch.Tensor:
+  """Far enough before the command that one settle step cannot leave the window."""
+  return _approaching_command(shifted, KNEE_TUMBLE_SETTLE_TOL + 0.25)
+
+
+def _past_command(shifted: torch.Tensor) -> torch.Tensor:
+  """Far enough past the command that the pose must lock without another turn."""
+  return shifted > 0.25
+
+
+def _command_shift(tumble) -> torch.Tensor:
+  """``wrap(shin - command)`` for every knee. Forward coast increases it."""
+  robot = tumble._env.scene["robot"]
+  joints = robot.data.joint_pos
+  shin = _wrap_to_pi(
+    joints[:, tumble._hip_ids] + tumble._axis_signs * joints[:, tumble._knee_ids]
+  )
+  return _wrap_to_pi(shin - tumble._pose_term()._neg_asin)
+
+
+def _assert_settle_rule() -> None:
+  """The coast ends inside the window, past the command, and near a half turn."""
+  shifted = torch.tensor([-1.5, -0.4, 0.2, 1.5, 2.9, -2.9])
+  keep = _approaching_command(shifted, KNEE_TUMBLE_SETTLE_TOL)
+  if keep.tolist() != [True, False, False, False, False, False]:
+    raise SystemExit(f"Settle window was {keep.tolist()}.")
   hip = torch.zeros(2)
   cmd = torch.zeros(2)
   current = torch.tensor([0.0, torch.pi])

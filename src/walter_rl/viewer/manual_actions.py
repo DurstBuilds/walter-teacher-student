@@ -223,6 +223,7 @@ def _tumble_channel(term: KneeTumbleAction) -> ActionChannel:
   """Shared knee speed. Below the threshold the knees coast to horizontal."""
   threshold = float(term.cfg.threshold)
   coast = float(term.cfg.coast_speed)
+  settle = float(term.cfg.settle_tolerance)
   scale = _scalar_scale(term)
   return ActionChannel(
     label="Knee tumble",
@@ -230,7 +231,9 @@ def _tumble_channel(term: KneeTumbleAction) -> ActionChannel:
     hint=(
       f"Above {threshold:g}, every knee spins at (value - {threshold:g}) × {scale:g} rad/s "
       f"and the sine pose is ignored. Below {threshold:g}, each knee keeps turning "
-      f"forward at {coast:g} rad/s until its shin crosses its commanded angle or that angle plus 180°."
+      f"forward at {coast:g} rad/s while its shin is more than {settle:g} rad short of "
+      f"the commanded angle. Within that window, past the command, or within {settle:g} rad "
+      "of the command plus 180°, the sine pose locks."
     ),
     minimum=0.0,
     maximum=threshold + _TUMBLE_HEADROOM,

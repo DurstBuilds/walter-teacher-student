@@ -1,0 +1,24 @@
+{
+  "action_space": "sin_tumble",
+  "control_hz": 50,
+  "episode_length_s": 10.0,
+  "hip_stiffness": 800.0,
+  "hip_damping": 100.0,
+  "knee_position_gain": 200.0,
+  "knee_velocity_gain": 100.0,
+  "hip_action_scale": 1.2217304763960306,
+  "knee_action_scale": 2.0,
+  "wheel_action_scale": 20.0,
+  "lin_vel_x": [
+    -0.5,
+    2.0
+  ],
+  "ang_vel_z": [
+    -1.0,
+    1.0
+  ],
+  "standing_fraction": 0.1,
+  "standing_yaw_fraction": 0.5,
+  "heading_fraction": 0.0,
+  "forward_fraction": 0.5
+}

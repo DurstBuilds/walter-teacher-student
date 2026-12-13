@@ -122,6 +122,10 @@ class TerrainGeneratorCfg:
   """Named sub-terrain configurations to populate the grid."""
   difficulty_range: tuple[float, float] = (0.0, 1.0)
   """Min and max difficulty values used when generating sub-terrains."""
+  row_difficulties: tuple[float, ...] | None = None
+  """Difficulty of each curriculum row. None spaces rows evenly across
+  ``difficulty_range``. When set, the length must equal ``num_rows``.
+  Random mode ignores this and still draws a difficulty per patch."""
   add_lights: bool = False
   """If True, adds a directional light above the terrain grid."""
 
@@ -159,6 +163,12 @@ class TerrainGenerator:
       self._num_cols = len(self.cfg.sub_terrains)
     else:
       self._num_cols = self.cfg.num_cols
+
+    chosen = self.cfg.row_difficulties
+    if chosen is not None and len(chosen) != self.cfg.num_rows:
+      raise ValueError(
+        f"row_difficulties has {len(chosen)} entries. num_rows is {self.cfg.num_rows}."
+      )
 
     for sub_cfg in self.cfg.sub_terrains.values():
       sub_cfg.size = self.cfg.size
@@ -251,11 +261,9 @@ class TerrainGenerator:
     # One column per terrain type — proportion is only for spawning.
     sub_terrains_cfgs = list(self.cfg.sub_terrains.values())
 
-    lower, upper = self.cfg.difficulty_range
     for sub_col in range(self._num_cols):
       for sub_row in range(self.cfg.num_rows):
-        t = sub_row / max(self.cfg.num_rows - 1, 1)
-        difficulty = lower + (upper - lower) * t
+        difficulty = self._row_difficulty(sub_row)
         world_position = self._get_sub_terrain_position(sub_row, sub_col)
         spawn_origin = self._create_terrain_geom(
           spec,
@@ -266,6 +274,19 @@ class TerrainGenerator:
           sub_col,
         )
         self.terrain_origins[sub_row, sub_col] = spawn_origin
+
+  def _row_difficulty(self, sub_row: int) -> float:
+    """Difficulty for one curriculum row.
+
+    An explicit ``row_difficulties`` entry wins. Otherwise the row is spaced
+    evenly from the first difficulty to the last.
+    """
+    chosen = self.cfg.row_difficulties
+    if chosen is not None:
+      return float(chosen[sub_row])
+    lower, upper = self.cfg.difficulty_range
+    span = sub_row / max(self.cfg.num_rows - 1, 1)
+    return lower + (upper - lower) * span
 
   def _get_sub_terrain_position(self, row: int, col: int) -> np.ndarray:
     """Get the world position for a sub-terrain at the given grid indices.

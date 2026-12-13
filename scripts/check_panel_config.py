@@ -17,12 +17,15 @@ from walter_rl.assets.walter_fs.walter_constants import (
 from walter_rl.panel.overlay import (
   OverlayError,
   apply_env,
+  apply_playback_terrain,
   apply_policy_shape,
   apply_privileged_scan,
   apply_ppo,
   assert_resume_layout,
+  clean_preset_name,
   clean_run_name,
   dated_run_folder,
+  preset_save_name,
   default_overlay,
   layout_fingerprint,
   overlay_for_checkpoint,
@@ -56,6 +59,9 @@ def main() -> None:
   _privileged_actor_input()
   _unknown_action_space_rejected()
   _velocity_ceiling_reaches_the_command()
+  _playback_uses_the_armed_terrain()
+  _terrace_reaches_training_and_playback()
+  _cube_width_reaches_the_grid()
   print("panel config passed")
 
 
@@ -178,8 +184,22 @@ def _bad_names_rejected() -> None:
   moment = datetime(2026, 11, 19, 14, 41, 5)
   if dated_run_folder("teacher_1", moment=moment) != "2026-11-19_teacher_1":
     raise SystemExit("A named run did not keep the date prefix.")
-  if dated_run_folder("", moment=moment) != "2026-11-19_14-41-05":
+  if dated_run_folder("", moment=moment) != "2026-11-19_14-41":
     raise SystemExit("A blank run name did not keep the date and time.")
+  if preset_save_name("", "teacher_1", moment=moment) != "2026-11-19_teacher_1":
+    raise SystemExit("A blank preset name did not use the training folder.")
+  if preset_save_name("   ", "", moment=moment) != "2026-11-19_14-41":
+    raise SystemExit("A blank preset and run name did not use the dated folder.")
+  if preset_save_name("custom_tab", "teacher_1", moment=moment) != "custom_tab":
+    raise SystemExit("A typed preset name was replaced.")
+  long_run = "a" * 64
+  if preset_save_name("", long_run, moment=moment) != f"2026-11-19_{long_run}":
+    raise SystemExit("A long run name did not fit in the preset name.")
+  try:
+    clean_preset_name("b" * 76)
+  except OverlayError:
+    return
+  raise SystemExit("Accepted a preset name longer than a dated run folder.")
 
 
 def _randomization_switch_removes_draws() -> None:
@@ -348,6 +368,179 @@ def _ceiling_draw_is_uniform() -> None:
     raise SystemExit("The open forward range is not a uniform draw on ±1 m/s.")
 
 
+def _playback_uses_the_armed_terrain() -> None:
+  """Teacher playback takes the Terrain tab, then keeps three levels."""
+  cfg = walter_fs_privileged_teacher_env_cfg(play=True)
+  before = _terrain_snapshot(cfg)
+  apply_playback_terrain(cfg, default_overlay())
+  played = _terrain_snapshot(cfg)
+  if played["columns"] != before["columns"] or played["size"] != before["size"]:
+    raise SystemExit("Default overlay changed the playback columns or tile size.")
+  if played["rows"] != 3 or played["difficulties"] != (0.0, 5 / 9, 1.0):
+    raise SystemExit(
+      f"Default playback rows are {played['rows']} at {played['difficulties']}."
+    )
+  if cfg.scene.terrain.max_init_terrain_level is not None:
+    raise SystemExit("Playback stopped sampling every row.")
+  overlay = default_overlay()
+  overlay["terrain"]["tile_y"] = 5.0
+  overlay["terrain"]["num_rows"] = 4
+  overlay["terrain"]["columns"]["random_grid"] = False
+  overlay["terrain"]["bump_radii"] = [0.1] * 10
+  apply_playback_terrain(cfg, overlay)
+  generator = cfg.scene.terrain.terrain_generator
+  if generator.size != (8.0, 5.0):
+    raise SystemExit(f"Playback kept the default tile size: {generator.size}.")
+  if generator.num_rows != 3 or generator.row_difficulties != (0.0, 2 / 3, 1.0):
+    raise SystemExit(
+      "Playback did not keep the easiest, middle, and hardest of the four rows."
+    )
+  if "random_grid" in generator.sub_terrains:
+    raise SystemExit("Playback kept a column the terrain tab turned off.")
+  radii = generator.sub_terrains["speed_bump_round"].height_radii
+  if tuple(radii) != (0.1,) * 10:
+    raise SystemExit("Playback kept the default bump heights.")
+  if cfg.scene.terrain.max_init_terrain_level is not None:
+    raise SystemExit("Playback stopped sampling every configured row.")
+  overlay["terrain"]["num_rows"] = 2
+  apply_playback_terrain(cfg, overlay)
+  if generator.num_rows != 2 or generator.row_difficulties is not None:
+    raise SystemExit("A two-row curriculum was trimmed or kept a stale difficulty list.")
+  _playback_difficulty_reaches_the_generator()
+  other = walter_fs_privileged_teacher_env_cfg(play=True, task="stairs")
+  stairs = other.scene.terrain.terrain_generator.size
+  apply_playback_terrain(other, overlay)
+  if other.scene.terrain.terrain_generator.size != stairs:
+    raise SystemExit("Playback rewrote a non-teacher scene.")
+
+
+def _playback_difficulty_reaches_the_generator() -> None:
+  """A listed row difficulty is what the curriculum generator builds."""
+  from mjlab.terrains.config import flat
+  from mjlab.terrains.terrain_generator import TerrainGenerator, TerrainGeneratorCfg
+
+  cfg = TerrainGeneratorCfg(
+    size=(8.0, 8.0),
+    num_rows=3,
+    curriculum=True,
+    sub_terrains={"flat": flat()},
+    row_difficulties=(0.0, 5 / 9, 1.0),
+  )
+  generator = TerrainGenerator(cfg)
+  built = tuple(generator._row_difficulty(row) for row in range(3))
+  if built != (0.0, 5 / 9, 1.0):
+    raise SystemExit(f"Generator difficulties are {built}.")
+  even = TerrainGeneratorCfg(
+    size=(8.0, 8.0),
+    num_rows=2,
+    curriculum=True,
+    sub_terrains={"flat": flat()},
+  )
+  spaced = tuple(TerrainGenerator(even)._row_difficulty(row) for row in range(2))
+  if spaced != (0.0, 1.0):
+    raise SystemExit(f"Even spacing is {spaced}.")
+
+
+def _terrace_reaches_training_and_playback() -> None:
+  """The terrace repeats four steps and a 2 m landing, and the panel owns its riser."""
+  import mujoco
+  import numpy as np
+
+  from walter_rl.tasks.velocity.mdp.terrace_stairs import TerraceStairsCfg, terrace_profile
+
+  _assert_terrace_pattern(8.0, 0.1)
+  _assert_terrace_pattern(20.0, 0.1)
+  spans, origin_x = terrace_profile(8.0, 0.1)
+  cfg = TerraceStairsCfg(proportion=1.0, step_height_range=(0.1, 0.1))
+  cfg.size = (8.0, 8.0)
+  built = cfg.function(1.0, mujoco.MjSpec(), np.random.default_rng(0))
+  if abs(float(built.origin[0]) - origin_x) > 1e-6 or abs(float(built.origin[2])) > 1e-6:
+    raise SystemExit(f"Terrace spawn is {built.origin.tolist()}, expected x {origin_x} at ground.")
+  tops = {round(float(geom.geom.pos[2] + geom.geom.size[2]), 6) for geom in built.geometries}
+  expected = {round(span.top, 6) for span in spans}
+  if tops != expected:
+    raise SystemExit(f"Terrace surfaces {sorted(tops)} do not match {sorted(expected)}.")
+  overlay = default_overlay()
+  if overlay["terrain"]["columns"].get("terrace_stairs") is not True:
+    raise SystemExit("The terrace column is missing from the terrain tab.")
+  overlay["terrain"]["stair_height"] = [0.04, 0.1]
+  overlay["terrain"]["terrace_steps"] = 3
+  overlay["terrain"]["terrace_landing_m"] = 1.5
+  overlay["terrain"]["terrace_step_width"] = 0.4
+  trained = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(trained, overlay)
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_playback_terrain(play, overlay)
+  for scene, label in ((trained, "Training"), (play, "Playback")):
+    if _terrace_shape(scene) != (3, 1.5, 0.4, (0.04, 0.1)):
+      raise SystemExit(f"{label} terrace is {_terrace_shape(scene)}.")
+  spans, _origin = terrace_profile(
+    16.0, 0.1, step_width=0.4, flight_steps=3, landing_m=1.5,
+  )
+  flights = _terrace_flights(spans)
+  if any(len(flight) != 3 for flight in flights):
+    raise SystemExit("The panel flight length did not reach the terrace layout.")
+  gap = next(span for span in spans if span.kind == "landing")
+  if abs((gap.x1 - gap.x0) - 1.5) > 1e-6:
+    raise SystemExit(f"The panel landing did not reach the terrace layout: {gap.x1 - gap.x0:g} m.")
+
+
+def _assert_terrace_pattern(length: float, rise: float) -> None:
+  """Flights of four rising steps, with a 2 m landing between flights."""
+  from walter_rl.tasks.velocity.mdp.terrace_stairs import terrace_profile
+
+  spans, origin_x = terrace_profile(length, rise)
+  flights = _terrace_flights(spans)
+  if len(flights) < 2:
+    raise SystemExit(f"A {length:g} m terrace has {len(flights)} flights.")
+  for flight in flights:
+    if len(flight) != 4:
+      raise SystemExit(f"A terrace flight has {len(flight)} steps.")
+    runs = [step.x1 - step.x0 for step in flight]
+    if any(abs(run - 0.3) > 1e-6 for run in runs):
+      raise SystemExit(f"Terrace treads are {runs}.")
+  for earlier, later in zip(flights, flights[1:]):
+    landing = next(span for span in spans if abs(span.x0 - earlier[-1].x1) < 1e-6)
+    if landing.kind != "landing" or abs((landing.x1 - landing.x0) - 2.0) > 1e-6:
+      raise SystemExit(f"Landing between flights is {landing.x1 - landing.x0:g} m.")
+    if later[0].x0 < landing.x1 - 1e-6:
+      raise SystemExit("The next flight starts inside the landing.")
+  if spans[0].kind != "approach" or origin_x >= flights[0][0].x0:
+    raise SystemExit("Terrace spawn is not on the flat approach.")
+  height = 0.0
+  for step in (step for flight in flights for step in flight):
+    height += rise
+    if abs(step.top - height) > 1e-6:
+      raise SystemExit(f"Step top {step.top} is not {height}.")
+
+
+def _terrace_flights(spans) -> list:
+  """Step spans grouped into the flights they were laid out in."""
+  flights = []
+  current = []
+  for span in spans:
+    if span.kind == "step":
+      current.append(span)
+      continue
+    if current:
+      flights.append(current)
+      current = []
+  if current:
+    flights.append(current)
+  return flights
+
+
+def _terrain_snapshot(cfg) -> dict:
+  """Columns, rows, difficulties, and tile size on a generated ground."""
+  generator = cfg.scene.terrain.terrain_generator
+  return {
+    "columns": tuple(generator.sub_terrains),
+    "rows": generator.num_rows,
+    "difficulties": generator.row_difficulties,
+    "size": tuple(generator.size),
+  }
+
+
 def _unknown_action_space_rejected() -> None:
   """An id that is not on the scheme list is an overlay error."""
   payload = default_overlay()
@@ -386,6 +579,37 @@ def _write_layout(fingerprint: dict):
   return folder / "model_0.pt"
 
 
+def _cube_width_reaches_the_grid() -> None:
+  """Cube width is the cell side in meters and leaves the height alone."""
+  fresh = walter_fs_privileged_teacher_env_cfg(play=False)
+  stock = fresh.scene.terrain.terrain_generator.sub_terrains["random_grid"]
+  overlay = default_overlay()
+  if overlay["terrain"]["cube_width"] != stock.grid_width:
+    raise SystemExit("Cube width default is not the cell side the builder uses.")
+  overlay["terrain"]["cube_width"] = 0.8
+  trained = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(trained, overlay)
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_playback_terrain(play, overlay)
+  for scene, label in ((trained, "Training"), (play, "Playback")):
+    grid = scene.scene.terrain.terrain_generator.sub_terrains["random_grid"]
+    if abs(grid.grid_width - 0.8) > 1e-9:
+      raise SystemExit(f"{label} cube width is {grid.grid_width}.")
+    if grid.grid_height_range != stock.grid_height_range:
+      raise SystemExit(f"{label} cube width changed the height.")
+
+
+def _terrace_shape(cfg) -> tuple:
+  """Flight, landing, tread, and riser range on the terrace column."""
+  stair = cfg.scene.terrain.terrain_generator.sub_terrains["terrace_stairs"]
+  return (
+    int(stair.flight_steps),
+    float(stair.landing_m),
+    float(stair.step_width),
+    tuple(stair.step_height_range),
+  )
+
+
 def _snapshot(cfg) -> dict:
   """A few values that a default overlay must leave alone."""
   scan = _scan(cfg)
@@ -406,6 +630,8 @@ def _snapshot(cfg) -> dict:
     "knee_stiffness": _knee_servo(cfg)[0],
     "lin_vel_x": tuple(cfg.commands["twist"].ranges.lin_vel_x),
     "velocity_ceiling": tuple(cfg.commands["twist"].lin_vel_x_ceiling.items()),
+    "terrace": _terrace_shape(cfg),
+    "cube_width": cfg.scene.terrain.terrain_generator.sub_terrains["random_grid"].grid_width,
   }
 
 

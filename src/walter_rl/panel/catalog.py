@@ -12,7 +12,7 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _TRAIN_LIN_VEL_X,
 )
 
-_RUN_FORMAT = "%Y-%m-%d_%H-%M-%S"
+_RUN_FORMATS = ("%Y-%m-%d_%H-%M-%S", "%Y-%m-%d_%H-%M")
 _MODEL_NAME = re.compile(r"^model_(\d+)\.pt$")
 _EXPERIMENTS = (
   ("walter_fs_privileged_teacher", "privileged_teacher", "Privileged teacher"),
@@ -150,9 +150,11 @@ def _experiment(folder: str) -> tuple[str, str]:
 
 def _run_label(path: Path) -> tuple[str, str]:
   """Return a display time and a sort key for one run directory."""
-  try:
-    moment = datetime.strptime(path.name, _RUN_FORMAT)
-  except ValueError:
-    stamp = datetime.fromtimestamp(path.stat().st_mtime)
-    return path.name, stamp.strftime("%Y-%m-%d %H:%M:%S")
-  return moment.strftime("%Y-%m-%d %H:%M"), moment.strftime("%Y-%m-%d %H:%M:%S")
+  for fmt in _RUN_FORMATS:
+    try:
+      moment = datetime.strptime(path.name, fmt)
+    except ValueError:
+      continue
+    return moment.strftime("%Y-%m-%d %H:%M"), moment.strftime("%Y-%m-%d %H:%M:%S")
+  stamp = datetime.fromtimestamp(path.stat().st_mtime)
+  return path.name, stamp.strftime("%Y-%m-%d %H:%M:%S")

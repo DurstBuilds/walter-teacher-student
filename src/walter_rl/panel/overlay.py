@@ -42,6 +42,7 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _ACTUATED_JOINTS,
   _COMMAND_DELAY_LAGS,
   _CUBE_FIELD_HEIGHT_SCALE,
+  _CUBE_FIELD_WIDTH_M,
   _FRONT_FACE_X,
   _ANG_VEL_STD,
   _LIN_VEL_STD,
@@ -73,12 +74,14 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   TEACHER_FORWARD_TRACK_WEIGHT,
   TEACHER_HIP_POSE_WEIGHT,
   TEACHER_LIMB_TORQUE_WEIGHT,
+  TEACHER_PREDICTIVE_TUMBLE_WEIGHT,
   TEACHER_RIDE_HEIGHT_WEIGHT,
   TEACHER_ROLL_PITCH_WEIGHT,
   TEACHER_SHIN_LEVEL_WEIGHT,
   TEACHER_SLIP_WEIGHT,
   TEACHER_STAND_STILL_WEIGHT,
   TEACHER_STUCK_WEIGHT,
+  TEACHER_TUMBLE_SWITCH_WEIGHT,
   TEACHER_TORSO_CONTACT_FORCE_REF_N,
   TEACHER_TORSO_CONTACT_WEIGHT,
   TEACHER_UPRIGHT_WEIGHT,
@@ -90,12 +93,18 @@ from walter_rl.tasks.velocity.mdp import finite_joint_pos_rel
 from walter_rl.tasks.velocity.mdp.rewards import (
   CLIMB_PROGRESS_MIN_HEIGHT,
   CLIMB_PROGRESS_SPEED,
+  PREDICTIVE_TUMBLE_STEP_RADII,
 )
 from walter_rl.tasks.velocity.mdp.teacher_schedule import (
   DEFAULT_KNOTS,
   DEFAULT_SPEED_BUMP_UNLOCK,
   PHASE_A_END,
   knot_value,
+)
+from walter_rl.tasks.velocity.mdp.terrace_stairs import (
+  TERRACE_FLIGHT_STEPS,
+  TERRACE_LANDING_M,
+  TERRACE_STEP_WIDTH_M,
 )
 
 _COT_TARGET = "rewards.cost_of_transport.weight"
@@ -129,10 +138,13 @@ _REWARD_PARAM_KEYS = (
   "force_ref",
   "speed",
   "min_height",
+  "step_radii",
 )
 
 _PPO = privileged_teacher_ppo_runner_cfg(max_iterations=1)
 _RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+# A training folder is the date prefix plus a run name, so a preset can be longer.
+_PRESET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,74}$")
 _PANEL_DIR = Path("logs/panel")
 _ACTIVE_NAME = "active.json"
 _LAUNCH_NAME = "launch.json"
@@ -184,8 +196,12 @@ _COLUMNS = (
   ("wave", "Waves"),
   ("speed_bump_round", "Round bumps"),
   ("speed_bump_square", "Square bumps"),
-  ("pyramid_stairs", "Stairs up"),
-  ("pyramid_stairs_inv", "Stairs down"),
+  # The spawn is the center platform. The inverted pit is a climb out,
+  # so that column is Stairs up. The pyramid starts on top, so leaving it
+  # is Stairs down.
+  ("pyramid_stairs_inv", "Stairs up"),
+  ("pyramid_stairs", "Stairs down"),
+  ("terrace_stairs", "Terraces"),
   ("random_rough", "Rough"),
   ("random_grid", "Cubes"),
 )
@@ -349,6 +365,54 @@ def apply_env(cfg, overlay: dict) -> None:
   _apply_simulation(cfg, overlay["simulation"])
   _apply_actuators(cfg, overlay)
   _apply_observations(cfg, overlay)
+
+
+def apply_playback_terrain(cfg, overlay: dict) -> None:
+  """Write the armed teacher terrain onto a teacher play scene.
+
+  Columns, tile size, and every scale match the Terrain tab. The grid then
+  keeps three rows: the easiest, the middle, and the hardest of that
+  curriculum. Those rows keep the difficulty they had in training, so a
+  shorter grid does not rescale the middle. A reset still picks among the
+  rows that remain. Flat, rough, stairs, and course stay as built, because
+  those scenes are an explicit ground choice.
+  """
+  terrain = getattr(cfg.scene, "terrain", None)
+  generator = None if terrain is None else terrain.terrain_generator
+  if generator is None or "speed_bump_round" not in generator.sub_terrains:
+    return
+  _apply_terrain(cfg, overlay["terrain"])
+  _keep_playback_levels(generator)
+
+
+def _keep_playback_levels(generator) -> None:
+  """Leave the easiest, middle, and hardest curriculum rows.
+
+  A three-row grid would otherwise space difficulty at 0, 1/2, and 1.
+  The middle row of a longer curriculum is not 1/2, so each kept row
+  stores the difficulty it had when the full grid was built.
+  """
+  trained = int(generator.num_rows)
+  indexes = _playback_level_indexes(trained)
+  if indexes == tuple(range(trained)):
+    return
+  span = trained - 1
+  generator.row_difficulties = tuple(index / span for index in indexes)
+  generator.num_rows = len(indexes)
+
+
+def _playback_level_indexes(num_rows: int) -> tuple[int, ...]:
+  """Row indexes for the easiest, middle, and hardest levels.
+
+  Three or fewer rows are already that set. A longer grid keeps row 0,
+  the center row, and the last row. An even count has two center rows;
+  the higher one is the middle.
+  """
+  if num_rows < 1:
+    raise OverlayError(f"Curriculum rows must be positive. Got {num_rows}.")
+  if num_rows <= 3:
+    return tuple(range(num_rows))
+  return (0, num_rows // 2, num_rows - 1)
 
 
 def apply_playback_rewards(cfg, overlay: dict) -> None:
@@ -660,11 +724,21 @@ def list_presets(root: Path) -> dict[str, list[str]]:
   return found
 
 
-def save_preset(root: Path, tab: str, name: object, overlay: dict) -> None:
-  """Store one tab of ``overlay`` under ``name``."""
-  path = _preset_file(root, tab, name)
+def save_preset(
+  root: Path,
+  tab: str,
+  name: object,
+  overlay: dict,
+  run_name: object = "",
+  *,
+  moment: datetime | None = None,
+) -> str:
+  """Store one tab of ``overlay`` and return the filename that was used."""
+  saved = preset_save_name(name, run_name, moment=moment)
+  path = _preset_file(root, tab, saved)
   path.parent.mkdir(parents=True, exist_ok=True)
   path.write_text(json.dumps(overlay[tab], indent=2) + "\n")
+  return saved
 
 
 def load_preset(root: Path, tab: str, name: object) -> dict:
@@ -683,12 +757,34 @@ def load_preset(root: Path, tab: str, name: object) -> dict:
 
 
 def dated_run_folder(raw: object, *, moment: datetime | None = None) -> str:
-  """Return ``YYYY-MM-DD_name``. A blank name keeps the clock time after the date."""
+  """Return ``YYYY-MM-DD_name``. A blank name keeps hours and minutes after the date."""
   now = moment or datetime.now()
   name = clean_run_name(raw)
   if name is None:
-    return now.strftime("%Y-%m-%d_%H-%M-%S")
+    return now.strftime("%Y-%m-%d_%H-%M")
   return f"{now.strftime('%Y-%m-%d')}_{name}"
+
+
+def preset_save_name(
+  name: object,
+  run_name: object = "",
+  *,
+  moment: datetime | None = None,
+) -> str:
+  """Use the typed preset name, or the folder a train click would create now."""
+  if name is None or (isinstance(name, str) and not name.strip()):
+    return dated_run_folder(run_name, moment=moment)
+  return clean_preset_name(name)
+
+
+def clean_preset_name(raw: object) -> str:
+  """Return a preset filename. Blank and unsafe names are rejected."""
+  if not isinstance(raw, str) or not raw.strip():
+    raise OverlayError("Name the preset.")
+  text = raw.strip()
+  if _PRESET_NAME.fullmatch(text) is None:
+    raise OverlayError("Use letters, numbers, _ and - only, and start with a letter or number.")
+  return text
 
 
 def clean_run_name(raw: object) -> str | None:
@@ -742,7 +838,7 @@ def _apply_rewards(cfg, rewards: dict) -> None:
       term.weight = float(spec["weight"])
     for key in (
       "std", "lin_std", "ang_std", "target_height", "force_ref",
-      "speed", "min_height",
+      "speed", "min_height", "step_radii",
     ):
       if key in spec:
         term.params[key] = float(spec[key])
@@ -885,6 +981,7 @@ def _apply_terrain(cfg, terrain: dict) -> None:
   generator.sub_terrains = kept
   generator.num_cols = len(kept)
   generator.num_rows = int(terrain["num_rows"])
+  generator.row_difficulties = None
   generator.size = (float(terrain["tile_x"]), float(terrain["tile_y"]))
   _retune_columns(kept, terrain)
   _apply_velocity_ceilings(cfg, terrain, kept)
@@ -899,7 +996,7 @@ def _apply_velocity_ceilings(cfg, terrain: dict, kept: dict) -> None:
 
 
 def _retune_columns(subs: dict, terrain: dict) -> None:
-  """Write bump, wave, stair, and cube numbers onto columns that remain."""
+  """Write bump, wave, stair, terrace, and cube numbers onto columns that remain."""
   radii = tuple(float(value) for value in terrain["bump_radii"])
   for name in ("speed_bump_round", "speed_bump_square"):
     if name in subs:
@@ -910,13 +1007,23 @@ def _retune_columns(subs: dict, terrain: dict) -> None:
   for name in ("pyramid_stairs", "pyramid_stairs_inv"):
     if name in subs:
       subs[name] = replace(subs[name], step_height_range=stairs)
+  if "terrace_stairs" in subs:
+    subs["terrace_stairs"] = replace(
+      subs["terrace_stairs"],
+      step_height_range=stairs,
+      flight_steps=int(terrain["terrace_steps"]),
+      landing_m=float(terrain["terrace_landing_m"]),
+      step_width=float(terrain["terrace_step_width"]),
+    )
   if "random_grid" not in subs:
     return
-  low, high = box_random_grid(proportion=1.0).grid_height_range
-  scale = float(terrain["cube_height_scale"])
+  stock = box_random_grid(proportion=1.0)
+  low, high = stock.grid_height_range
+  height_scale = float(terrain["cube_height_scale"])
   subs["random_grid"] = replace(
     subs["random_grid"],
-    grid_height_range=(low, low + (high - low) * scale),
+    grid_height_range=(low, low + (high - low) * height_scale),
+    grid_width=float(terrain["cube_width"]),
   )
 
 
@@ -1121,9 +1228,7 @@ def _preset_file(root: Path, tab: str, name: object) -> Path:
   """Path for one named preset. The name is a single safe filename."""
   if tab not in _TAB_IDS:
     raise OverlayError("Unknown tab.")
-  cleaned = clean_run_name(name)
-  if cleaned is None:
-    raise OverlayError("Name the preset.")
+  cleaned = clean_preset_name(name)
   return root / _PANEL_DIR / _PRESET_DIR / tab / f"{cleaned}.json"
 
 
@@ -1521,6 +1626,8 @@ def _reward_fields() -> list[Field]:
     ("climb_progress", "weight", "Reward weights", "Climb progress", TEACHER_CLIMB_PROGRESS_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("climb_progress", "speed", "Reward weights", "Climb progress speed", CLIMB_PROGRESS_SPEED, 0.05, 0.05, 3),
     ("climb_progress", "min_height", "Reward weights", "Climb progress height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
+    ("predictive_tumble", "weight", "Reward weights", "Predictive tumble", TEACHER_PREDICTIVE_TUMBLE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("predictive_tumble", "step_radii", "Reward weights", "Up-step height", PREDICTIVE_TUMBLE_STEP_RADII, 0.01, 0, 4),
     ("upright", "weight", "Penalty weights", "Upright", TEACHER_UPRIGHT_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("wheel_wheel_collision", "weight", "Penalty weights", "Wheel collision", TEACHER_WHEEL_COLLISION_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("action_rate_l2", "weight", "Penalty weights", "Action rate", TEACHER_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -20, 20),
@@ -1533,6 +1640,8 @@ def _reward_fields() -> list[Field]:
     ("hip_pose", "weight", "Penalty weights", "Hip pose", TEACHER_HIP_POSE_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("shin_level", "weight", "Penalty weights", "Shin level", TEACHER_SHIN_LEVEL_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("flat_tumble", "weight", "Penalty weights", "Flat tumble", TEACHER_FLAT_TUMBLE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("flat_tumble", "min_height", "Penalty weights", "Flat tumble height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
+    ("tumble_switch", "weight", "Penalty weights", "Tumble switch", TEACHER_TUMBLE_SWITCH_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("stand_still", "weight", "Penalty weights", "Stand still", TEACHER_STAND_STILL_WEIGHT, _WEIGHT_STEP, -20, 20),
     ("stuck", "weight", "Penalty weights", "Stuck", TEACHER_STUCK_WEIGHT, _WEIGHT_STEP, -20, 20),
   )
@@ -1562,12 +1671,16 @@ def _reward_fields() -> list[Field]:
     ("climb_progress", "weight"): "Scales a term that rises toward 1 while tumbling on a bump, stairs, or the cube field with a positive forward command and a tall object in the height scan.",
     ("climb_progress", "speed"): "Forward speed, in m/s. The term is about 0.6 here and near 1 at a few times this speed.",
     ("climb_progress", "min_height"): "Meters. The height scan must contain a surface at least this far above its lowest hit. One wheel radius is 0.11 m.",
+    ("predictive_tumble", "weight"): "Raw tumble action, capped at 3, while the forward command is at least 0.2 m/s and the height scan shows an upward step. Downward steps return 0.",
+    ("predictive_tumble", "step_radii"): "Wheel radii. Forward-adjacent rays ahead of the torso must rise by at least this much. Two thirds of the 0.11 m wheel is about 0.073 m. A step already behind the torso does not count.",
     ("combined_tracking", "weight"): "Scales the product of the forward and yaw kernels. Either miss drives the bonus toward zero.",
     ("combined_tracking", "lin_std"): "Forward-speed tolerance of the combined bonus, in m/s. Matches the forward tracking width.",
     ("combined_tracking", "ang_std"): "Yaw-rate tolerance of the combined bonus, in rad/s. Matches the yaw tracking width.",
     ("hip_pose", "weight"): "Mean squared hip angle from the thigh-down T-pose. Stays on during a spin on flat, wave, and rough ground. Zero only while tumbling on stairs or a speed bump.",
     ("shin_level", "weight"): "Mean squared shin tilt from horizontal. Zero when each shin is parallel to the ground, including after a half turn. Stays on during a spin on flat, wave, and rough ground, and is zero only while tumbling on stairs or a speed bump.",
-    ("flat_tumble", "weight"): "Absolute tumble action on flat, wave, and rough columns. Stairs, speed bumps, and the cube field return 0.",
+    ("flat_tumble", "weight"): "Absolute tumble action on every terrain when the height scan does not see a tall object. Always on for the wave column. A tall object elsewhere returns 0.",
+    ("flat_tumble", "min_height"): "Meters. The penalty applies when the scan span is below this, except on waves, where it always applies. Same test as climb progress, inverted. One wheel radius is 0.11 m.",
+    ("tumble_switch", "weight"): "1 when the tumble action crosses the spin threshold, otherwise 0. A noisy action that crosses every step pays every step. A committed switch pays once.",
     ("stand_still", "weight"): "Sum of absolute raw actions while the linear and yaw commands are both zero. A yaw-in-place command returns 0.",
     ("stuck", "weight"): "1 when the forward command is above 0.2 m/s and body forward speed is below 0.1 m/s. Otherwise 0.",
   }
@@ -1750,8 +1863,12 @@ def _terrain_fields() -> list[Field]:
       count_min=10, count_max=10, hint="Bump height in wheel radii. Ten values, from the easiest row to the hardest.",
     ),
     _span(("terrain", "wave_amplitude"), "terrain", "Shape", "Wave amplitude", _WAVE_AMPLITUDE, 0.01, 0, 1, hint="Meters, from the easiest row to the hardest."),
-    _span(("terrain", "stair_height"), "terrain", "Shape", "Stair height", _ROUGH_TRAIN_STAIR_HEIGHT, 0.01, 0, 0.5, hint="Step height in meters, easiest row to hardest."),
+    _span(("terrain", "stair_height"), "terrain", "Shape", "Stair height", _ROUGH_TRAIN_STAIR_HEIGHT, 0.01, 0, 0.5, hint="Step height in meters for the pyramids and the terrace, easiest row to hardest."),
+    _whole_num(("terrain", "terrace_steps"), "terrain", "Shape", "Terrace steps", TERRACE_FLIGHT_STEPS, 1, 1, 16, "Steps in one flight. The landing follows, then the flight repeats, climbing along the drive direction."),
+    _num(("terrain", "terrace_landing_m"), "terrain", "Shape", "Terrace landing", TERRACE_LANDING_M, 0.1, 0, 20, "Meters of flat ground between flights."),
+    _num(("terrain", "terrace_step_width"), "terrain", "Shape", "Terrace tread", TERRACE_STEP_WIDTH_M, 0.05, 0.05, 2, "Depth of one step along the drive direction, in meters."),
     _num(("terrain", "cube_height_scale"), "terrain", "Shape", "Cube height scale", _CUBE_FIELD_HEIGHT_SCALE, 0.05, 0, 2, "Fraction of the stock cube-field height on the hardest row."),
+    _num(("terrain", "cube_width"), "terrain", "Shape", "Cube width", _CUBE_FIELD_WIDTH_M, 0.05, 0.1, 2, "Side length of each cube cell, in meters."),
     _whole_num(("terrain", "num_rows"), "terrain", "Shape", "Rows", _TEACHER_ROWS, 1, 1, 20, "Difficulty levels in each column. Row 0 is the easiest."),
     _num(("terrain", "tile_x"), "terrain", "Shape", "Tile length", _TEACHER_TILE_SIZE[0], 0.5, 2, 20, "Meters along the direction the robot drives."),
     _num(("terrain", "tile_y"), "terrain", "Shape", "Tile width", _TEACHER_TILE_SIZE[1], 0.5, 2, 20, "Meters across the tile."),

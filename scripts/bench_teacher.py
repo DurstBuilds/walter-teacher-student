@@ -33,7 +33,10 @@ from walter_rl.assets.walter_fs.walter_constants import KNEE_TUMBLE_THRESHOLD
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   walter_fs_privileged_teacher_env_cfg,
 )
-from walter_rl.tasks.velocity.mdp.knee_actions import KneeTumbleAction
+from walter_rl.tasks.velocity.mdp.knee_actions import (
+  KneeTumbleAction,
+  _approaching_command,
+)
 from walter_rl.tasks.velocity.mdp.observations import (
   _ROBOT_WEIGHT_N,
   wheel_contact_flags,
@@ -417,8 +420,6 @@ def _match_knee(
     "vel": robot.data.joint_vel_target[:, tumble._knee_ids],
     "fast": tumble._fast,
     "coasting": tumble._coasting,
-    "have_prev": tumble._have_prev,
-    "prev_shin": tumble._prev_shin,
     "engaged": tumble._engaged,
     "speed": tumble._speed_cmd,
   }
@@ -437,15 +438,13 @@ def _legacy_knee_substep(env: ManagerBasedRlEnv) -> dict:
   current = joint_pos[:, tumble._knee_ids]
   pose_target, pose_vel = _legacy_pose(pose, joint_pos, robot.data.joint_vel, current)
   fast = tumble._raw_actions[:, 0] > tumble.cfg.threshold
-  coasting, shin = _legacy_coast(tumble, joint_pos, pose, fast)
+  coasting = _legacy_coast(tumble, joint_pos, pose, fast)
   active = fast.unsqueeze(-1) | coasting
   return {
     "pos": torch.where(active, current, pose_target),
     "vel": torch.where(active, _legacy_spin(tumble, fast), pose_vel),
     "fast": fast,
     "coasting": coasting,
-    "have_prev": coasting.clone(),
-    "prev_shin": shin,
     "engaged": fast | coasting.any(dim=-1),
     "speed": _legacy_shared_speed(tumble, fast, coasting),
   }
@@ -466,23 +465,22 @@ def _legacy_pose(pose, joint_pos, joint_vel, current: torch.Tensor):
 
 
 def _legacy_coast(tumble, joint_pos, pose, fast: torch.Tensor):
-  """Previous coast update, including the work later substeps used to repeat."""
+  """Settle rule, from the coast bits before this substep's apply.
+
+  The coast continues only while the shin is still short of the command.
+  Reaching the settle window, passing the command, or sitting on the
+  half-turn stop clears it. The fast spin clears it as well.
+  """
   enter = tumble._fast & ~fast
   shin = _legacy_wrap(
     joint_pos[:, tumble._hip_ids]
     + tumble._axis_signs * joint_pos[:, tumble._knee_ids]
   )
   target = -torch.asin(pose._processed_actions)
-  entered = enter.unsqueeze(-1)
-  coasting = tumble._coasting | entered
+  coasting = tumble._coasting | enter.unsqueeze(-1)
   shifted = _legacy_wrap(shin - target)
-  coasting = coasting & ~(entered & _legacy_near(shifted))
-  have_prev = tumble._have_prev & ~entered
-  shifted_prev = _legacy_wrap(tumble._prev_shin - target)
-  crossed = _legacy_crossed(shifted_prev, shifted, have_prev, coasting)
-  coasting = coasting & ~crossed
-  coasting = coasting & ~fast.unsqueeze(-1)
-  return coasting, shin
+  coasting = coasting & _approaching_command(shifted, tumble.cfg.settle_tolerance)
+  return coasting & ~fast.unsqueeze(-1)
 
 
 def _legacy_spin(tumble, fast: torch.Tensor) -> torch.Tensor:
@@ -501,22 +499,6 @@ def _legacy_shared_speed(tumble, fast: torch.Tensor, coasting: torch.Tensor) -> 
   stopped = torch.zeros_like(excess)
   selected = torch.where(coasting.any(dim=-1), coast, stopped)
   return torch.where(fast, excess * tumble._scale, selected)
-
-
-def _legacy_near(shifted: torch.Tensor) -> torch.Tensor:
-  """Previous stop test. ``shifted`` is already ``wrap(shin - target)``."""
-  distance = shifted.abs()
-  return (distance < 1.0e-3) | ((math.pi - distance) < 1.0e-3)
-
-
-def _legacy_crossed(shifted_prev, shifted, have_prev, coasting) -> torch.Tensor:
-  """Previous crossing test from the two wrapped angles."""
-  step = shifted - shifted_prev
-  through_zero = (
-    (shifted_prev < 0.0) & (shifted >= 0.0) & (step > 0.0) & (step < math.pi)
-  )
-  through_pi = (shifted_prev > 0.0) & (shifted < 0.0) & (step < -math.pi)
-  return have_prev & coasting & (through_zero | through_pi)
 
 
 def _legacy_wrap(angles: torch.Tensor) -> torch.Tensor:

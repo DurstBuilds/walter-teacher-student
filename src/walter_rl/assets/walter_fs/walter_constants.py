@@ -73,9 +73,12 @@ KNEE_TUMBLE_THRESHOLD = 2.0
 # action falls through KNEE_TUMBLE_THRESHOLD.
 KNEE_TUMBLE_HYSTERESIS = 0.5
 # rad/s. After the raw action falls through the threshold, each knee
-# keeps this forward speed until hip + knee crosses that knee's commanded
-# angle or that angle plus 180°.
+# keeps this forward speed while the shin is still short of the command.
 KNEE_TUMBLE_COAST_SPEED = 3.0
+# rad. The coast hands the knee back to the sin pose this far before the
+# commanded angle, anywhere past that angle, and this close to that angle
+# plus 180°. Passing the command must not wind on for another turn.
+KNEE_TUMBLE_SETTLE_TOL = 1.0
 WHEEL_ACTION_SCALE = 30.0
 
 # Hips are straight down at zero. ±70 deg is the mechanical stop. The

@@ -59,7 +59,8 @@ def _sin_tumble_knees() -> dict:
   ``KNEE_TUMBLE_THRESHOLD`` every knee spins at
   ``(raw - threshold) * KNEE_VELOCITY_ACTION_SCALE`` rad/s and the pose is
   ignored. Falling through the threshold coasts at
-  ``KNEE_TUMBLE_COAST_SPEED`` until the shin crosses the commanded angle.
+  ``KNEE_TUMBLE_COAST_SPEED`` until the shin is within the settle tolerance
+  of the commanded angle. Past that angle the sin pose locks.
   """
   return {
     "knee_pos": AbsoluteKneeSinActionCfg(

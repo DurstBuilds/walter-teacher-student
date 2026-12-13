@@ -10,10 +10,12 @@ horizontal. Sine 1 lifts the forward wheel of every shin.
 ``knee_tumble`` is one extra action. Above its threshold every knee gets the
 same joint speed, ``(raw - threshold) * scale`` rad/s, and the sin pose is
 not applied. When the action falls back through the threshold, each knee
-keeps turning forward at ``KNEE_TUMBLE_COAST_SPEED`` until its shin angle
-``hip + knee`` crosses that knee's commanded angle or that angle plus 180°.
-The commanded angle is ``-asin`` of that knee's sin pose, in the same
-world sense on every shin. The sin pose takes over only after that crossing.
+keeps turning forward at ``KNEE_TUMBLE_COAST_SPEED`` while its shin is still
+short of the commanded angle by more than ``KNEE_TUMBLE_SETTLE_TOL``. The
+commanded angle is ``-asin`` of that knee's sin pose, in the same world
+sense on every shin. Reaching that window, passing the command, or already
+sitting within the tolerance of the command plus 180° ends the coast and
+the sin pose locks. A late sample past the command does not take another turn.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from mjlab.envs.mdp.actions.actions import BaseAction, BaseActionCfg, JointVeloc
 from walter_rl.assets.walter_fs.walter_constants import (
   KNEE_TUMBLE_COAST_SPEED,
   KNEE_TUMBLE_HYSTERESIS,
+  KNEE_TUMBLE_SETTLE_TOL,
   KNEE_TUMBLE_THRESHOLD,
 )
 
@@ -37,57 +40,22 @@ _KNEE_COUNT = 4
 # These two joints are authored with axis -Y. Positive joint motion is then
 # the same world rotation as a negative angle on the other knees.
 _REVERSED_KNEE_CORNERS = frozenset({"fl", "br"})
-# A shin already this close to a stop angle has crossed. Coasting it would
-# add a half turn.
-_COAST_ZERO_EPS = 1.0e-3
 
 
-def _near_stop(shin: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-  """True within ``_COAST_ZERO_EPS`` of ``target`` or ``target + π``."""
-  return _near_stop_shifted(_wrap_to_pi(shin - target))
+def _approaching_command(shifted: torch.Tensor, tolerance: float) -> torch.Tensor:
+  """True while a forward coast has not yet reached the commanded angle.
 
-
-def _near_stop_shifted(shifted: torch.Tensor) -> torch.Tensor:
-  """``_near_stop`` when ``shifted`` is already ``wrap(shin - target)``."""
-  distance = shifted.abs()
-  return (distance < _COAST_ZERO_EPS) | ((math.pi - distance) < _COAST_ZERO_EPS)
-
-
-def _crossed_command(
-  prev: torch.Tensor,
-  shin: torch.Tensor,
-  target: torch.Tensor,
-  have_prev: torch.Tensor,
-  coasting: torch.Tensor,
-) -> torch.Tensor:
-  """True when a coasting shin steps forward across ``target`` or ``target + π``.
-
-  Subtracting ``target`` makes those two angles 0° and 180°. A forward step
-  through 0° is a small positive wrapped delta. A forward step through 180°
-  wraps from just below +π to just above -π. The reverse jump does not end
-  the coast.
+  ``shifted`` is ``wrap(shin - command)`` and increases as the shin turns
+  forward. The acceptance window is ``tolerance`` wide on the near side of
+  the command. Anywhere past the command is already an overshoot, so the
+  coast ends and the sin pose locks instead of winding on. The same
+  tolerance around the command plus 180° also ends the coast: that release
+  is already on the other stop, and another turn is not required.
   """
-  return _crossed_shifted(
-    _wrap_to_pi(prev - target),
-    _wrap_to_pi(shin - target),
-    have_prev,
-    coasting,
-  )
-
-
-def _crossed_shifted(
-  shifted_prev: torch.Tensor,
-  shifted: torch.Tensor,
-  have_prev: torch.Tensor,
-  coasting: torch.Tensor,
-) -> torch.Tensor:
-  """``_crossed_command`` from angles already measured from the command."""
-  step = shifted - shifted_prev
-  through_zero = (
-    (shifted_prev < 0.0) & (shifted >= 0.0) & (step > 0.0) & (step < math.pi)
-  )
-  through_pi = (shifted_prev > 0.0) & (shifted < 0.0) & (step < -math.pi)
-  return have_prev & coasting & (through_zero | through_pi)
+  distance = shifted.abs()
+  near_half_turn = (math.pi - distance) <= tolerance
+  short_of_command = shifted < -tolerance
+  return short_of_command & ~near_half_turn
 
 
 def _wrap_to_pi(angles: torch.Tensor) -> torch.Tensor:
@@ -216,14 +184,17 @@ def _paired_hip_ids(action: BaseAction, patterns: tuple[str, ...]) -> torch.Tens
 class KneeTumbleActionCfg(JointVelocityActionCfg):
   """One raw action. Above ``threshold``, every knee spins at the excess times ``scale``.
 
-  Falling back through the threshold coasts each knee forward until its
-  shin crosses that knee's commanded angle or that angle plus 180°.
-  ``hysteresis`` remains for older callers and does not change that coast.
+  Falling back through the threshold coasts each knee forward until it is
+  within ``settle_tolerance`` of its commanded angle. Past that angle, and
+  within the same tolerance of that angle plus 180°, the coast ends and the
+  sin pose locks. ``hysteresis`` remains for older callers and does not
+  change that coast.
   """
 
   threshold: float = KNEE_TUMBLE_THRESHOLD
   hysteresis: float = KNEE_TUMBLE_HYSTERESIS
   coast_speed: float = KNEE_TUMBLE_COAST_SPEED
+  settle_tolerance: float = KNEE_TUMBLE_SETTLE_TOL
   hip_actuator_names: tuple[str, ...] = (r".*_hip",)
 
   def __post_init__(self) -> None:
@@ -231,6 +202,11 @@ class KneeTumbleActionCfg(JointVelocityActionCfg):
     if not 0.0 <= self.hysteresis < self.threshold:
       raise ValueError(
         f"Tumble hysteresis must be in [0, {self.threshold}), got {self.hysteresis}."
+      )
+    if not 0.0 <= self.settle_tolerance < math.pi / 2.0:
+      raise ValueError(
+        "Tumble settle tolerance must be in [0, π/2) so the command and "
+        f"the half-turn window stay apart, got {self.settle_tolerance}."
       )
 
   def build(self, env: ManagerBasedRlEnv) -> KneeTumbleAction:
@@ -257,15 +233,11 @@ class KneeTumbleAction(BaseAction):
     self._hip_ids = _paired_hip_ids(self, cfg.hip_actuator_names)
     self._axis_signs = knee_axis_signs(list(self._target_names), self.device)
     self._coast_speed = float(cfg.coast_speed)
+    self._settle_tol = float(cfg.settle_tolerance)
     self._fast = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
     self._coasting = torch.zeros(
       self.num_envs, _KNEE_COUNT, dtype=torch.bool, device=self.device
     )
-    self._have_prev = torch.zeros_like(self._coasting)
-    self._prev_shin = torch.zeros(
-      self.num_envs, _KNEE_COUNT, device=self.device
-    )
-    self._shifted = torch.zeros(self.num_envs, _KNEE_COUNT, device=self.device)
     self._latch_open = True
     self._latched_fast = torch.zeros(
       self.num_envs, dtype=torch.bool, device=self.device
@@ -285,7 +257,6 @@ class KneeTumbleAction(BaseAction):
       env_ids = slice(None)
     self._fast[env_ids] = False
     self._coasting[env_ids] = False
-    self._have_prev[env_ids] = False
 
   def process_actions(self, actions: torch.Tensor) -> None:
     """Scale the tumble command and open the once-per-step latch."""
@@ -293,7 +264,10 @@ class KneeTumbleAction(BaseAction):
     self._latch_open = True
 
   def apply_actions(self) -> None:
-    """Spin while the action is above the threshold, then coast to the pose.
+    """Spin while the action is above the threshold, then coast into the pose.
+
+    Inside the settle window, or once the shin passes the command, the knee
+    target is the sin pose again and the tumble speed is cleared.
 
     The masks cover every environment. Writing them all avoids a host sync
     on ``any()`` inside the physics substep. Fast, spin, and the command
@@ -335,39 +309,21 @@ class KneeTumbleAction(BaseAction):
     return fast
 
   def _update_coast(self, fast: torch.Tensor, joints: torch.Tensor) -> None:
-    """Start a forward coast when the fast spin drops through the threshold.
+    """Coast forward after the fast spin, then lock the pose near the command.
 
-    Coast entry only happens on the first substep. Later substeps already
-    cleared those bits, and the command angle has not changed, so the
-    previous wrapped angle is the last substep's.
+    Entry is only possible on the first substep: later substeps already
+    stored this step's fast bit, so the falling edge is gone. Each substep
+    drops any knee that has reached the settle window or passed the command.
     """
     shin = _wrap_to_pi(
       joints[:, self._hip_ids] + self._axis_signs * joints[:, self._knee_ids]
     )
     shifted = _wrap_to_pi(shin - self._latched_target)
-    if self._latch_open:
-      self._enter_coast(fast, shifted)
-      shifted_prev = _wrap_to_pi(self._prev_shin - self._latched_target)
-    else:
-      shifted_prev = self._shifted
-    crossed = _crossed_shifted(
-      shifted_prev, shifted, self._have_prev, self._coasting
-    )
-    self._coasting = self._coasting & ~crossed
-    if self._latch_open:
-      self._coasting = self._coasting & ~fast.unsqueeze(-1)
-      self._latch_open = False
-    self._prev_shin = shin
-    self._have_prev = self._coasting.clone()
-    self._shifted = shifted
-
-  def _enter_coast(self, fast: torch.Tensor, shifted: torch.Tensor) -> None:
-    """Arm each knee that just left the fast spin, unless it is already there."""
     enter = self._fast & ~fast
-    entered = enter.unsqueeze(-1)
-    self._coasting = self._coasting | entered
-    self._coasting = self._coasting & ~(entered & _near_stop_shifted(shifted))
-    self._have_prev = self._have_prev & ~entered
+    self._coasting = self._coasting | enter.unsqueeze(-1)
+    self._coasting = self._coasting & _approaching_command(shifted, self._settle_tol)
+    self._coasting = self._coasting & ~fast.unsqueeze(-1)
+    self._latch_open = False
 
   def _pose_term(self) -> AbsoluteKneeSinAction:
     """The sin pose that supplies each knee's commanded angle."""

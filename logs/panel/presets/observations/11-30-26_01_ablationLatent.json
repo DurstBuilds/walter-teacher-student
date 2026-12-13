@@ -1,0 +1,55 @@
+{
+  "privileged_actor": "raw",
+  "terms": {
+    "command": {
+      "enabled": true
+    },
+    "projected_gravity": {
+      "enabled": true
+    },
+    "base_ang_vel": {
+      "enabled": true,
+      "history_s": 0.4
+    },
+    "hip_pos": {
+      "enabled": true
+    },
+    "knee_sincos": {
+      "enabled": true
+    },
+    "joint_vel": {
+      "enabled": true,
+      "history_s": 0.4
+    },
+    "motor_torques": {
+      "enabled": true,
+      "history_s": 0.4
+    },
+    "actions": {
+      "enabled": true,
+      "history_s": 0.4
+    },
+    "joint_pos": {
+      "enabled": true,
+      "history_s": 0.4
+    },
+    "base_lin_vel": {
+      "enabled": true
+    },
+    "height_scan": {
+      "enabled": true
+    },
+    "wheel_contact_flags": {
+      "enabled": true
+    },
+    "wheel_contact_force": {
+      "enabled": true
+    },
+    "physics_parameters": {
+      "enabled": true
+    }
+  },
+  "scan_length": 1.7,
+  "scan_width": 0.8,
+  "scan_resolution": 0.05
+}

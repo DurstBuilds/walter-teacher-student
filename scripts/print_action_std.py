@@ -1,6 +1,8 @@
 """Print per-action Gaussian std from a privileged-teacher checkpoint.
 
-Labels match the Actions sliders in debug playback (hip/knee/tumble/wheels).
+Training already writes these curves to TensorBoard under ``Policy/action_std``.
+This script reads a saved checkpoint. Labels match the Actions sliders in
+debug playback (hip/knee/tumble/wheels).
 
 Examples:
   uv run python scripts/print_action_std.py

@@ -219,8 +219,16 @@ def _save_preset(handler: Handler) -> None:
     raise PanelError("Expected the current settings.")
   overlay = parse_overlay(raw)
   write_active(repo_root(), overlay)
-  save_preset(repo_root(), str(body.get("tab", "")), body.get("name"), overlay)
-  handler.send_json(200, _config_payload(overlay))
+  saved = save_preset(
+    repo_root(),
+    str(body.get("tab", "")),
+    body.get("name"),
+    overlay,
+    body.get("run_name", ""),
+  )
+  payload = _config_payload(overlay)
+  payload["name"] = saved
+  handler.send_json(200, payload)
 
 
 def _load_preset(handler: Handler) -> None:

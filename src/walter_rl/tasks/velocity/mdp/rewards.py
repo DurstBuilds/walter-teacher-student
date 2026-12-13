@@ -7,7 +7,7 @@ import torch
 from mjlab.entity import Entity
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.managers.scene_entity_config import SceneEntityCfg
-from mjlab.sensor import ContactSensor
+from mjlab.sensor import ContactSensor, GridPatternCfg
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
 from walter_rl.assets.walter_fs.walter_constants import KNEE_TUMBLE_THRESHOLD
@@ -29,25 +29,29 @@ _WHEEL_RADIUS_M = 0.11
 _ACTUATED_JOINT_PATTERNS = (r".*_hip", r".*_knee", r".*_axle[12]")
 _WHEEL_JOINT_PATTERN = r".*_axle[12]"
 _WHEEL_CONTACT_ATTR = "wheel_contact"
-# Stairs and both speed-bump columns. Flat, waves, rough, and cubes pay nothing.
+# Stairs, the terrace, and both speed-bump columns. Flat, waves, rough, and cubes pay nothing.
 _CLIMB_COLUMNS = frozenset({
   "speed_bump_round",
   "speed_bump_square",
   "pyramid_stairs",
   "pyramid_stairs_inv",
+  "terrace_stairs",
 })
 # Climb progress also pays on the cube field. Flat, waves, and rough do not.
 _PROGRESS_COLUMNS = _CLIMB_COLUMNS | {"random_grid"}
-# Flat tumble pays on these columns only. Stairs, bumps, and cubes do not.
-_GROUND_COLUMNS = frozenset({"flat", "wave", "random_rough"})
+# Wave crests look tall in the scan. Flat tumble ignores the scan on this column.
+_WAVE_COLUMNS = frozenset({"wave"})
+_WAVE_TYPES_ATTR = "_flat_tumble_wave_flags"
 # Horizontal length of the body forward axis. Below this the nose is near
 # vertical and that axis flips, so it is not a heading.
 _HEADING_FLAT_MIN = 0.25
 _TUMBLE_ACTION = "knee_tumble"
 _TUMBLE_INDEX_ATTR = "_tumble_climb_action_index"
+_FORWARD_PAIRS_ATTR = "_forward_step_pairs"
+# One grid cell, plus half a cell of float slack. Two cells do not pair.
+_FORWARD_PAIR_SLACK = 1.5
 _CLIMB_TYPES_ATTR = "_tumble_climb_type_flags"
 _PROGRESS_TYPES_ATTR = "_climb_progress_type_flags"
-_GROUND_TYPES_ATTR = "_flat_tumble_type_flags"
 # Commands inside this band count as a full stop for the stand-still penalty.
 _STAND_COMMAND_EPS = 1e-4
 # Forward command above this, with body speed below the cap, counts as stuck.
@@ -56,6 +60,12 @@ _STUCK_SPEED_MAX = 0.1
 # Forward command above this, and body speed below the stall, counts as stuck.
 TUMBLE_CLIMB_COMMAND_MIN = 0.2
 TUMBLE_CLIMB_STALL_SPEED = 0.15
+# Raw tumble action stops growing here. Past this the bonus is flat.
+PREDICTIVE_TUMBLE_ACTION_CAP = 3.0
+# Forward command at or above this, with an upward step in the scan.
+PREDICTIVE_TUMBLE_COMMAND_MIN = 0.2
+# Upward step, in wheel radii, that opens the predictive tumble bonus.
+PREDICTIVE_TUMBLE_STEP_RADII = 2.0 / 3.0
 # ``1 - exp(-forward / this)`` is about 0.63 here and about 0.92 at 1 m/s.
 CLIMB_PROGRESS_SPEED = 0.4
 # One wheel radius. The height scan must see at least this much rise.
@@ -166,7 +176,7 @@ def tumble_climb(
 ) -> torch.Tensor:
   """Capped raw tumble action while a forward command is stalled on a climb.
 
-  Stairs and both speed-bump columns qualify. The return is the raw tumble
+  Stairs, the terrace, and both speed-bump columns qualify. The return is the raw tumble
   action, limited to ``KNEE_TUMBLE_THRESHOLD``, so the bonus grows until the
   knees are about to spin and then stops. A negative action still counts:
   that is what walks the mean up from the dead zone. Flat ground, waves, a
@@ -178,6 +188,35 @@ def tumble_climb(
   active = _climb_stall(env, command_name, command_min, stall_speed, asset_cfg)
   capped = torch.clamp(raw, max=KNEE_TUMBLE_THRESHOLD)
   return torch.where(active, capped, torch.zeros_like(capped))
+
+
+def predictive_tumble(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  step_radii: float = PREDICTIVE_TUMBLE_STEP_RADII,
+  command_min: float = PREDICTIVE_TUMBLE_COMMAND_MIN,
+  sensor_name: str = _PROGRESS_SCAN,
+) -> torch.Tensor:
+  """Raw tumble action, capped at 3, while an upward step is in the scan.
+
+  The return rises linearly with the raw action and stops at
+  ``PREDICTIVE_TUMBLE_ACTION_CAP``. A negative action still counts, which
+  walks the mean up from the dead zone. The term is 0 unless the forward
+  command is at least ``command_min`` and some forward-adjacent ray pair
+  ahead of the torso rises by at least ``step_radii`` wheel radii. A
+  downward step does not count, and a step already behind the torso does
+  not either, so descending stairs stay at 0. A missing scan, a missing
+  command, and a controller without ``knee_tumble`` return 0.
+  """
+  raw = _tumble_raw(env)
+  command = env.command_manager.get_command(command_name)
+  if raw is None or command is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  min_jump = float(step_radii) * _WHEEL_RADIUS_M
+  rising = _scan_has_upward_step(env, sensor_name, min_jump)
+  moving = command[:, 0] >= command_min
+  capped = torch.clamp(raw, max=PREDICTIVE_TUMBLE_ACTION_CAP)
+  return torch.where(rising & moving, capped, torch.zeros_like(capped))
 
 
 def climb_progress(
@@ -197,8 +236,8 @@ def climb_progress(
   reward weight scales that ceiling. A yaw command rotates the heading. The
   forward command must be positive. Near vertical the heading is dropped and
   the term is 0. The knees must be spinning or coasting, and the column must
-  be a speed bump, stairs, or the cube field. The height scan must contain a
-  surface at least ``min_height`` above its lowest hit, one wheel radius by
+  be a speed bump, stairs, the terrace, or the cube field. The height scan
+  must contain a surface at least ``min_height`` above its lowest hit, one wheel radius by
   default. Flat, waves, rough, a short object, a missing scan, and a
   controller without ``knee_tumble`` return 0.
   """
@@ -214,18 +253,43 @@ def climb_progress(
   return torch.where(moving, shaped, torch.zeros_like(shaped))
 
 
-def flat_tumble(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Absolute tumble action on flat, wave, and rough columns.
+def flat_tumble(
+  env: ManagerBasedRlEnv,
+  min_height: float = CLIMB_PROGRESS_MIN_HEIGHT,
+  sensor_name: str = _PROGRESS_SCAN,
+) -> torch.Tensor:
+  """Absolute tumble action when the scan sees nothing tall, and always on waves.
 
-  Stairs, speed bumps, the cube field, a missing terrain grid, and a
-  missing ``knee_tumble`` term all return 0. The reward weight supplies
-  the sign.
+  Every other column uses the climb-progress tall-object test, inverted. The
+  scan must not contain a surface at least ``min_height`` above its lowest
+  hit. A missing scan counts as no tall object. The wave column ignores that
+  scan, so a crest still pays the absolute tumble action. A tall object on
+  any other column returns 0. A missing ``knee_tumble`` term returns 0. The
+  reward weight supplies the sign.
   """
   raw = _tumble_raw(env)
-  on_ground = _ground_columns(env)
-  if raw is None or on_ground is None:
+  if raw is None:
     return torch.zeros(env.num_envs, device=env.device)
-  return torch.where(on_ground, raw.abs(), torch.zeros_like(raw))
+  tall = _scan_sees_tall_object(env, sensor_name, min_height)
+  active = _wave_columns(env) | ~tall
+  return torch.where(active, raw.abs(), torch.zeros_like(raw))
+
+
+def tumble_switch(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """1 when the raw tumble action crosses the spin threshold.
+
+  The previous and current actions sit on opposite sides of
+  ``KNEE_TUMBLE_THRESHOLD``. Staying above or below returns 0, so a noisy
+  action that crosses every step pays every step and a committed switch
+  pays once. A controller without ``knee_tumble`` returns 0. The reward
+  weight supplies the sign.
+  """
+  raw = _tumble_raw(env)
+  if raw is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  prev = env.action_manager.prev_action[:, _tumble_column(env)]
+  crossed = (raw > KNEE_TUMBLE_THRESHOLD) != (prev > KNEE_TUMBLE_THRESHOLD)
+  return crossed.to(dtype=raw.dtype)
 
 
 def stuck(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
@@ -520,7 +584,7 @@ def _zero_while_tumbling_on_climb(
   env: ManagerBasedRlEnv,
   penalty: torch.Tensor,
 ) -> torch.Tensor:
-  """Zero the penalty only while tumbling on a stair or speed-bump column.
+  """Zero the penalty only while tumbling on a climb column.
 
   Flat, wave, rough, and the cube field keep the penalty during a spin.
   A missing tumble action or a missing terrain grid also keeps it.
@@ -838,11 +902,157 @@ def _scan_height_span(
   return span, hit
 
 
-def _ground_columns(env: ManagerBasedRlEnv) -> torch.Tensor | None:
-  """True on flat, wave, or rough. None when the grid is missing."""
-  flags = _named_column_flags(env, _GROUND_COLUMNS, _GROUND_TYPES_ATTR)
-  if flags is None:
+def _scan_has_upward_step(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  min_jump: float,
+) -> torch.Tensor:
+  """True when a forward-adjacent ray pair rises by at least ``min_jump``.
+
+  A threshold of 0 means any upward step. Flat ground, where the rise is 0,
+  stays off.
+  """
+  rise = _max_forward_rise(env, sensor_name)
+  if rise is None:
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+  if min_jump <= 0.0:
+    return rise > 0.0
+  return rise >= min_jump
+
+
+def _max_forward_rise(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> torch.Tensor | None:
+  """Largest upward step between forward-adjacent hits, in meters.
+
+  None when the scan or its forward pairs are missing. Misses are dropped.
+  A miss reports the ray origin and would look like a step.
+  """
+  measured = _scan_hits(env, sensor_name)
+  pairs = _cached_forward_pairs(env, sensor_name)
+  if measured is None or pairs is None:
     return None
+  height, valid = measured
+  return _max_upward_step(height, valid, pairs)
+
+
+def _scan_hits(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+  """World-z of each hit, and whether that ray hit. None when the scan is missing."""
+  if sensor_name not in env.scene.sensors:
+    return None
+  data = env.scene[sensor_name].data
+  distances = data.distances
+  hit_pos = data.hit_pos_w
+  if distances is None or hit_pos is None or distances.numel() == 0:
+    return None
+  height = hit_pos[..., 2].reshape(env.num_envs, -1)
+  valid = distances.reshape(env.num_envs, -1) >= 0
+  return height, valid
+
+
+def _cached_forward_pairs(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> torch.Tensor | None:
+  """(rear, front) ray indices along body +x, computed once per sensor."""
+  cache = getattr(env, _FORWARD_PAIRS_ATTR, None)
+  if not isinstance(cache, dict):
+    cache = {}
+    setattr(env, _FORWARD_PAIRS_ATTR, cache)
+  if sensor_name not in cache:
+    cache[sensor_name] = _forward_pairs(env, sensor_name)
+  return cache[sensor_name]
+
+
+def _forward_pairs(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> torch.Tensor | None:
+  """Forward-adjacent pairs for a grid scan, or None when it is not one."""
+  if sensor_name not in env.scene.sensors:
+    return None
+  sensor = env.scene[sensor_name]
+  pattern = getattr(sensor.cfg, "pattern", None)
+  if not isinstance(pattern, GridPatternCfg) or pattern.resolution <= 0.0:
+    return None
+  offsets, _directions = pattern.generate_rays(None, str(env.device))
+  if sensor.num_rays != offsets.shape[0]:
+    return None
+  return _adjacent_forward_pairs(offsets, float(pattern.resolution))
+
+
+def _adjacent_forward_pairs(
+  offsets: torch.Tensor,
+  resolution: float,
+) -> torch.Tensor | None:
+  """(rear, front) indices one cell apart along +x on the same lateral line."""
+  x = offsets[:, 0]
+  y = offsets[:, 1]
+  # Shift off a half-step so a row that lands on n.5 still stays one row.
+  y_bin = torch.round(y / resolution + 0.25).to(dtype=torch.long)
+  limit = resolution * _FORWARD_PAIR_SLACK
+  chunks: list[torch.Tensor] = []
+  for row in torch.unique(y_bin):
+    chunk = _row_forward_pairs(x, y_bin, row, limit)
+    if chunk is not None:
+      chunks.append(chunk)
+  if not chunks:
+    return None
+  pairs = torch.cat(chunks, dim=0)
+  # A rise behind the torso is a step already passed. Counting it would
+  # keep paying while the scan ahead is descending.
+  ahead = x[pairs[:, 1]] >= 0.0
+  if not bool(ahead.any()):
+    return None
+  return pairs[ahead]
+
+
+def _row_forward_pairs(
+  x: torch.Tensor,
+  y_bin: torch.Tensor,
+  row: torch.Tensor,
+  limit: float,
+) -> torch.Tensor | None:
+  """Neighbor pairs in one lateral row, ordered from rear to front."""
+  idx = torch.nonzero(y_bin == row, as_tuple=False).flatten()
+  if idx.numel() < 2:
+    return None
+  idx = idx[torch.argsort(x[idx])]
+  dx = x[idx[1:]] - x[idx[:-1]]
+  keep = (dx > 0) & (dx <= limit)
+  paired = torch.stack((idx[:-1][keep], idx[1:][keep]), dim=1)
+  if paired.shape[0] == 0:
+    return None
+  return paired
+
+
+def _max_upward_step(
+  height: torch.Tensor,
+  valid: torch.Tensor,
+  pairs: torch.Tensor,
+) -> torch.Tensor:
+  """Largest rise from the rear ray to the front ray of each pair.
+
+  Invalid hits contribute 0. The rise is clamped at 0, so a drop elsewhere
+  in the scan does not hide an upward step.
+  """
+  rear = pairs[:, 0]
+  front = pairs[:, 1]
+  rise = height[:, front] - height[:, rear]
+  both = valid[:, rear] & valid[:, front]
+  rise = torch.where(both, rise, torch.zeros_like(rise))
+  return rise.clamp(min=0).amax(dim=-1)
+
+
+def _wave_columns(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """True on the wave column. False when the terrain grid is missing."""
+  flags = _named_column_flags(env, _WAVE_COLUMNS, _WAVE_TYPES_ATTR)
+  if flags is None:
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
   return flags[env.scene.terrain.terrain_types]
 
 

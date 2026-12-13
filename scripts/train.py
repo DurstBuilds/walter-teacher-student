@@ -9,14 +9,16 @@ New runs write under ``logs/rsl_rl``. Pass ``--log-root`` to put them
 somewhere else. Checkpoints load through ``--resume`` with an explicit path.
 ``--config`` applies a panel overlay after the scene is built. ``--run-name``
 is the suffix after today's date, as in ``2026-11-19_name``. Without it,
-the folder is ``YYYY-MM-DD_HH-MM-SS``.
+the folder is ``YYYY-MM-DD_HH-MM``.
 
 ``--resume`` loads the weights, optimizer, and iteration counter.
 ``--max-iterations`` is how many additional updates to run. The new
 checkpoints go in a new ``YYYY-MM-DD_name`` directory under the log root.
 
 Scalars are written as TensorBoard events in the run log directory. View
-them with ``uv run tensorboard --logdir logs/rsl_rl``.
+them with ``uv run tensorboard --logdir logs/rsl_rl``. Each iteration also
+writes the Gaussian standard deviation of every action under
+``Policy/action_std``, using the same names as the Actions sliders.
 
 Every 500 iterations after the first, ``scripts/eval_course.py`` records a
 course clip of at most 15 seconds into ``eval_vids`` inside that run's log
@@ -50,6 +52,7 @@ from walter_rl.panel.overlay import (
   write_layout,
   write_run_overlay,
 )
+from walter_rl.rl.action_std import attach_action_std_log
 from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.rl.vecenv import RslRlVecEnvWrapper
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
@@ -58,6 +61,8 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   apply_checkpoint_height_scan,
   walter_fs_privileged_teacher_env_cfg,
 )
+from walter_rl.viewer.manual_actions import _channels
+
 _COURSE_VIDEO_EVERY = 500
 _GPU_READY_TIMEOUT_S = 180.0
 _GPU_POLL_S = 0.25
@@ -139,6 +144,7 @@ def _learn(
     )
   _attach_hyperparam_ramps(runner, applied)
   _attach_course_videos(runner, device, enabled=record_eval_video)
+  attach_action_std_log(runner, [channel.label for channel in _channels(env)])
   print(f"[INFO] Training on {device}. Logs: {log_dir}")
   runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
   env.close()
