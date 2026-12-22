@@ -22,13 +22,13 @@ flowchart TD
 
 `walter_fs_privileged_teacher_env_cfg` then changes that plant:
 
-- The waist hinge is replaced by a joint equality at angle 0 (`src/walter_rl/assets/walter_fs/waist.py`). It is not an action.
+- The 11-D and 10-D schemes replace the waist hinge with a joint equality at angle 0. The 12-D scheme commands that hinge as a position action instead (`src/walter_rl/assets/walter_fs/waist.py`).
 - Hip position servos are raised to 800 N·m/rad and 100 N·m·s/rad so wheel torque cannot fold a thigh off a zero command.
 - The knee action is an unbounded velocity target at 6 rad/s per unit action. Knee stiffness is 0 and knee damping is the velocity gain, so the hinge can pass through more than one full turn.
 - Wheel velocity stays a velocity target. On bump tiles in the knee-only phase the target is written to zero.
 - Physics stays at 5 ms. Decimation is 4, so the policy runs at 50 Hz. Actuator commands are delayed by 0–4 physics steps.
 
-The action layout is hips `[0:4]`, knees `[4:8]`, wheels `[8:16]`. Hip position targets are clipped to outward splay only (front hips ≤ 0, rear hips ≥ 0 rad before the ±70° stop). mjlab's action manager scales those values and writes joint targets. Each `DcMotorActuator` turns the target into a torque and clips it to the motor's torque-speed envelope. Warp then steps the batched model.
+The action layout is hips `[0:4]`, knees `[4:8]`, wheels `[8:16]`. Hip position targets on the 11-D, 10-D, and 12-D controllers are clipped to outward splay only (front hips ≤ 0, rear hips ≥ 0 rad before the ±70° stop). The 11-D+ controller clips every hip to that full ±70° stop. mjlab's action manager scales those values and writes joint targets. Each `DcMotorActuator` turns the target into a torque and clips it to the motor's torque-speed envelope. Warp then steps the batched model.
 
 The command that runs this loop for a trained policy is:
 

@@ -67,8 +67,8 @@ KNEE_VELOCITY_GAIN = 40.0
 KNEE_POSE_STIFFNESS = 80.0
 # Raw tumble action above this starts a shared knee spin. Speed is
 # (raw - threshold) * KNEE_VELOCITY_ACTION_SCALE, so it is 0 at the threshold.
-# A standard-normal sample clears 2 only about 2% of the time.
-KNEE_TUMBLE_THRESHOLD = 2.0
+# A N(0, 0.5) sample clears 1 about as often as a standard normal cleared 2 (~2%).
+KNEE_TUMBLE_THRESHOLD = 1.0
 # Older callers still pass this. The coast starts as soon as the raw
 # action falls through KNEE_TUMBLE_THRESHOLD.
 KNEE_TUMBLE_HYSTERESIS = 0.5
@@ -81,18 +81,22 @@ KNEE_TUMBLE_COAST_SPEED = 3.0
 KNEE_TUMBLE_SETTLE_TOL = 1.0
 WHEEL_ACTION_SCALE = 30.0
 
-# Hips are straight down at zero. ±70 deg is the mechanical stop. The
-# position action only commands outward splay: negative on the front hips,
-# positive on the rear.
+# Hips are straight down at zero. ±70 deg is the mechanical stop. The 11-D,
+# 10-D, and 12-D position actions command outward splay only: negative on
+# the front hips, positive on the rear. 11-D+ uses the full stop on every hip.
 HIP_ANGLE_LIMIT = math.radians(70.0)
 HIP_COMMAND_CLIP_FRONT = (-HIP_ANGLE_LIMIT, 0.0)
 HIP_COMMAND_CLIP_REAR = (0.0, HIP_ANGLE_LIMIT)
+HIP_COMMAND_CLIP_BOTH = (-HIP_ANGLE_LIMIT, HIP_ANGLE_LIMIT)
 # Knee is 0.180975 m below the hip. The wheel ellipsoid radius is 0.11 m.
 _LEG_DROP_M = 0.180975
 _WHEEL_RADIUS_M = 0.11
 # Settled torso (root) height with every hinge at zero.
 NOMINAL_ROOT_HEIGHT = _LEG_DROP_M + _WHEEL_RADIUS_M
 HIP_ACTION_SCALE = HIP_ANGLE_LIMIT
+# Waist position action. 0 keeps the front body in line with the rear.
+# ±1 twists it ±45° about the waist axis.
+WAIST_ACTION_SCALE = math.pi / 4.0
 # Clearance of the torso origin with the wheels planted: radius plus the
 # vertical component of the leg drop.
 RIDE_HEIGHT_MAX = NOMINAL_ROOT_HEIGHT

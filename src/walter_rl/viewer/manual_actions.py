@@ -19,8 +19,10 @@ from mjlab.envs.mdp.actions.actions import JointPositionAction, JointVelocityAct
 
 from walter_rl.tasks.velocity.mdp.knee_actions import (
   AbsoluteKneeSinAction,
+  EqualKneeTumbleAction,
   KneeTumbleAction,
 )
+from walter_rl.tasks.velocity.mdp.waist_action import WaistPositionAction
 from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityAction
 from walter_rl.viewer import WalterViserPlayViewer
 from walter_rl.viewer.motor_labels import motor_display_label
@@ -135,12 +137,16 @@ def _channels(env: ManagerBasedRlEnv) -> tuple[ActionChannel, ...]:
 
 def _term_channels(term: object) -> list[ActionChannel]:
   """Sliders for one action term."""
+  if isinstance(term, EqualKneeTumbleAction):
+    return [_equal_tumble_channel(term)]
   if isinstance(term, KneeTumbleAction):
     return [_tumble_channel(term)]
   if isinstance(term, SideCoupledWheelVelocityAction):
     return _wheel_channels(term)
   if isinstance(term, AbsoluteKneeSinAction):
     return _named_channels(term, "Knees", _knee_channel)
+  if isinstance(term, WaistPositionAction):
+    return [_waist_channel(term)]
   if isinstance(term, JointVelocityAction):
     return _named_channels(term, "Knees", _knee_velocity_channel)
   if isinstance(term, JointPositionAction):
@@ -164,15 +170,32 @@ def _hip_channel(term, label: str, group: str) -> ActionChannel:
   return ActionChannel(
     label=label,
     group=group,
-    hint=(
-      f"Raw output. ±1 is ±{degrees:.0f} deg from the default pose. "
-      "Front hips clip to ≤0; rear hips clip to ≥0."
-    ),
+    hint=_hip_hint(degrees, _hips_command_both_ways(term)),
     minimum=-_RAW_SPAN,
     maximum=_RAW_SPAN,
     initial=0.0,
     marks=_UNIT_MARKS,
   )
+
+
+def _hip_hint(degrees: float, both_ways: bool) -> str:
+  """Slider copy for one hip position channel."""
+  span = f"Raw output. ±1 is ±{degrees:.0f} deg from the default pose. "
+  if both_ways:
+    return span + "Each hip commands both sides of straight down, out to the joint stop."
+  return span + "Front hips clip to ≤0; rear hips clip to ≥0."
+
+
+def _hips_command_both_ways(term) -> bool:
+  """True when every hip clip spans both sides of straight down."""
+  clip = getattr(term.cfg, "clip", None)
+  if not isinstance(clip, dict) or not clip:
+    return False
+  for bounds in clip.values():
+    low, high = bounds
+    if not (low < 0.0 < high):
+      return False
+  return True
 
 
 def _knee_channel(_term, label: str, group: str) -> ActionChannel:
@@ -206,6 +229,23 @@ def _knee_velocity_channel(term, label: str, group: str) -> ActionChannel:
   )
 
 
+def _waist_channel(term) -> ActionChannel:
+  """Waist twist. 0 is aligned and ±1 is ±45°."""
+  degrees = math.degrees(_scalar_scale(term))
+  return ActionChannel(
+    label="Waist",
+    group="Waist",
+    hint=(
+      f"Raw output. 0 keeps the front body in line with the rear. "
+      f"±1 twists it ±{degrees:.0f} deg."
+    ),
+    minimum=-1.0,
+    maximum=1.0,
+    initial=0.0,
+    marks=_UNIT_MARKS,
+  )
+
+
 def _generic_channel(_term, label: str, group: str) -> ActionChannel:
   """Fallback for an action term this viewer does not name specially."""
   return ActionChannel(
@@ -234,6 +274,26 @@ def _tumble_channel(term: KneeTumbleAction) -> ActionChannel:
       f"forward at {coast:g} rad/s while its shin is more than {settle:g} rad short of "
       f"the commanded angle. Within that window, past the command, or within {settle:g} rad "
       "of the command plus 180°, the sine pose locks."
+    ),
+    minimum=0.0,
+    maximum=threshold + _TUMBLE_HEADROOM,
+    initial=0.0,
+    marks=((threshold, f"{threshold:g}"),),
+  )
+
+
+def _equal_tumble_channel(term: EqualKneeTumbleAction) -> ActionChannel:
+  """Shared shin angle. The position servo keeps the four knees together."""
+  threshold = float(term.cfg.threshold)
+  scale = _scalar_scale(term)
+  return ActionChannel(
+    label="Knee tumble",
+    group="Tumble",
+    hint=(
+      f"Above {threshold:g}, one shared shin angle advances at "
+      f"(value - {threshold:g}) × {scale:g} rad/s and the position servo holds "
+      "every knee on it. Below the threshold, each knee coasts into its sine pose "
+      "the same way as the 11-D controller."
     ),
     minimum=0.0,
     maximum=threshold + _TUMBLE_HEADROOM,

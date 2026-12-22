@@ -1,0 +1,37 @@
+{
+  "learning_rate": 0.001,
+  "entropy_coef": 0.001,
+  "clip_param": 0.2,
+  "gamma": 0.99,
+  "lam": 0.95,
+  "epochs": 5,
+  "minibatches": 4,
+  "desired_kl": 0.01,
+  "steps_per_env": 50,
+  "save_interval": 100,
+  "init_std_hip": 0.3,
+  "std_floor_hip": 0.1,
+  "init_std_knee": 0.3,
+  "std_floor_knee": 0.1,
+  "init_std_tumble": 0.4,
+  "std_floor_tumble": 0.2,
+  "init_std_waist": 0.3,
+  "std_floor_waist": 0.1,
+  "init_std_wheel": 0.3,
+  "std_floor_wheel": 0.1,
+  "latent_dim": 32,
+  "actor_hidden": [
+    512,
+    256,
+    128
+  ],
+  "critic_hidden": [
+    512,
+    256,
+    128
+  ],
+  "encoder_hidden": [
+    256,
+    128
+  ]
+}

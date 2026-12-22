@@ -11,6 +11,7 @@ from mjlab.entity import Entity
 from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
 from mjlab.utils.lab_api.math import (
   matrix_from_quat,
+  quat_apply,
   wrap_to_pi,
 )
 
@@ -32,6 +33,9 @@ class _LockedJoystickAxis:
 # for yaw. The outer positions are half of the slider maximum.
 # Viewer starting limits. Training ranges can be tighter than this.
 _DEFAULT_AXIS_MAX = {"lin_vel_x": 2.0, "ang_vel_z": 4.0}
+# Horizontal length of body +X. Below this the nose is near vertical and yaw
+# is not a heading. The heading penalty uses the same gate.
+HEADING_FLAT_MIN = 0.25
 _AXIS_COMMAND_FRACTION = 0.5
 _AXIS_HOTKEYS = (
   (0, "I", 1.0, "Forward"),
@@ -120,7 +124,7 @@ def _sample_span(
   return low + (high - low) * unit
 
 
-def _capped_forward_bounds(
+def _capped_span(
   low: float,
   high: float,
   ceiling: torch.Tensor,
@@ -175,6 +179,11 @@ class UniformVelocityCommand(CommandTerm):
     self.vel_command_w = torch.zeros(self.num_envs, 3, device=self.device)
     self.heading_target = torch.zeros(self.num_envs, device=self.device)
     self.heading_error = torch.zeros(self.num_envs, device=self.device)
+    # Integrated yaw command. Rewards read it; the next command update writes it.
+    self.heading_ref = torch.zeros(self.num_envs, device=self.device)
+    self._heading_needs_reset = torch.ones(
+      self.num_envs, dtype=torch.bool, device=self.device
+    )
     self.is_heading_env = torch.zeros(
       self.num_envs, dtype=torch.bool, device=self.device
     )
@@ -198,9 +207,11 @@ class UniformVelocityCommand(CommandTerm):
       )
       self._command_buf = torch.zeros(self.num_envs, 4, device=self.device)
 
-    # Filled on the first resample from ``lin_vel_x_ceiling`` and the grid.
+    # Filled on the first resample from the terrain ceilings and the grid.
     self._ceiling_ready = False
     self._ceiling_tensor: torch.Tensor | None = None
+    self._yaw_ceiling_ready = False
+    self._yaw_ceiling_tensor: torch.Tensor | None = None
 
     # Set by create_gui() when the viewer is active.
     self._joystick_enabled: viser.GuiCheckboxHandle | None = None
@@ -234,7 +245,7 @@ class UniformVelocityCommand(CommandTerm):
     r = torch.empty(len(env_ids), device=self.device)
     self._sample_forward(env_ids, r)
     self.vel_command_b[env_ids, 1] = r.uniform_(*self.cfg.ranges.lin_vel_y)
-    self.vel_command_b[env_ids, 2] = r.uniform_(*self.cfg.ranges.ang_vel_z)
+    self._sample_yaw(env_ids, r)
     _zero_yaw(self.vel_command_b, env_ids, r, self.cfg.zero_ang_vel_prob)
     if self.cfg.heading_command:
       assert self.cfg.ranges.heading is not None
@@ -260,6 +271,8 @@ class UniformVelocityCommand(CommandTerm):
     self._cap_forward(env_ids)
     self._resample_ride_height(env_ids, r)
     self._mark_standing_turns(env_ids, r)
+    self._cap_yaw(env_ids)
+    self._heading_needs_reset[env_ids] = True
 
   def reset(self, env_ids: torch.Tensor | slice | None) -> dict[str, float]:
     extras = super().reset(env_ids)
@@ -300,6 +313,7 @@ class UniformVelocityCommand(CommandTerm):
 
     self._cap_forward(None)
     self._hold_standing()
+    self._cap_yaw(None)
 
   def _mark_standing_turns(self, env_ids: torch.Tensor, rand: torch.Tensor) -> None:
     """Give a fraction of the new standing commands a yaw rate and no linear speed."""
@@ -311,8 +325,7 @@ class UniformVelocityCommand(CommandTerm):
     turn_ids = env_ids[turn]
     if len(turn_ids) == 0:
       return
-    low, high = self.cfg.ranges.ang_vel_z
-    yaw = torch.empty(len(turn_ids), device=self.device).uniform_(low, high)
+    yaw = self._draw_yaw(turn_ids)
     self.is_turning_stand_env[turn_ids] = True
     self._stand_yaw[turn_ids] = yaw
     self.vel_command_b[turn_ids, :2] = 0.0
@@ -369,29 +382,90 @@ class UniformVelocityCommand(CommandTerm):
       return None
     picked = types if env_ids is None else types[env_ids]
     low, high = self.cfg.ranges.lin_vel_x
-    return _capped_forward_bounds(low, high, table[picked])
+    return _capped_span(low, high, table[picked])
 
   def _ceiling_table(self) -> torch.Tensor | None:
     """Forward ceilings in sub-terrain order. ``None`` leaves the range alone."""
     if self._ceiling_ready:
       return self._ceiling_tensor
     self._ceiling_ready = True
-    self._ceiling_tensor = self._build_ceiling_table()
+    self._ceiling_tensor = self._build_ceiling_table(
+      self.cfg.lin_vel_x_ceiling, self.cfg.ranges.lin_vel_x
+    )
     return self._ceiling_tensor
 
-  def _build_ceiling_table(self) -> torch.Tensor | None:
-    """One ceiling per generator column. Missing names use the global max speed."""
-    ceilings = self.cfg.lin_vel_x_ceiling
+  def _build_ceiling_table(
+    self,
+    ceilings: dict[str, float] | None,
+    span: tuple[float, float],
+  ) -> torch.Tensor | None:
+    """One ceiling per generator column. Missing names use the global max."""
     if not ceilings:
       return None
     terrain = getattr(self._env.scene, "terrain", None)
     generator = getattr(getattr(terrain, "cfg", None), "terrain_generator", None)
     if generator is None:
       return None
-    low, high = self.cfg.ranges.lin_vel_x
+    low, high = span
     fallback = max(abs(low), abs(high))
     values = [float(ceilings.get(name, fallback)) for name in generator.sub_terrains]
     return torch.tensor(values, device=self.device, dtype=self.vel_command_b.dtype)
+
+  def _sample_yaw(self, env_ids: torch.Tensor, rand: torch.Tensor) -> None:
+    """Draw yaw rate. A terrain ceiling narrows the global range."""
+    bounds = self._yaw_bounds(env_ids)
+    if bounds is None:
+      self.vel_command_b[env_ids, 2] = rand.uniform_(*self.cfg.ranges.ang_vel_z)
+      return
+    low, high = bounds
+    self.vel_command_b[env_ids, 2] = _sample_span(rand, low, high, 1.0)
+
+  def _draw_yaw(self, env_ids: torch.Tensor) -> torch.Tensor:
+    """Uniform yaw for a fresh draw, inside the terrain ceiling when one applies."""
+    rand = torch.empty(len(env_ids), device=self.device)
+    bounds = self._yaw_bounds(env_ids)
+    if bounds is None:
+      return rand.uniform_(*self.cfg.ranges.ang_vel_z)
+    low, high = bounds
+    return _sample_span(rand, low, high, 1.0)
+
+  def _cap_yaw(self, env_ids: torch.Tensor | None) -> None:
+    """Pull the live yaw command inside the current terrain ceiling."""
+    bounds = self._yaw_bounds(env_ids)
+    if bounds is None:
+      return
+    low, high = bounds
+    if env_ids is None:
+      current = self.vel_command_b[:, 2]
+      self.vel_command_b[:, 2] = torch.minimum(torch.maximum(current, low), high)
+      return
+    current = self.vel_command_b[env_ids, 2]
+    self.vel_command_b[env_ids, 2] = torch.minimum(torch.maximum(current, low), high)
+
+  def _yaw_bounds(
+    self, env_ids: torch.Tensor | None
+  ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Per-environment yaw limits, or ``None`` when no ceiling applies."""
+    table = self._yaw_ceiling_table()
+    if table is None:
+      return None
+    terrain = getattr(self._env.scene, "terrain", None)
+    types = getattr(terrain, "terrain_types", None)
+    if types is None:
+      return None
+    picked = types if env_ids is None else types[env_ids]
+    low, high = self.cfg.ranges.ang_vel_z
+    return _capped_span(low, high, table[picked])
+
+  def _yaw_ceiling_table(self) -> torch.Tensor | None:
+    """Yaw ceilings in sub-terrain order. ``None`` leaves the range alone."""
+    if self._yaw_ceiling_ready:
+      return self._yaw_ceiling_tensor
+    self._yaw_ceiling_ready = True
+    self._yaw_ceiling_tensor = self._build_ceiling_table(
+      self.cfg.ang_vel_z_ceiling, self.cfg.ranges.ang_vel_z
+    )
+    return self._yaw_ceiling_tensor
 
   def _resample_ride_height(self, env_ids: torch.Tensor, rand: torch.Tensor) -> None:
     """Sample torso ride height. A fixed fraction is forced to the maximum."""
@@ -501,23 +575,65 @@ class UniformVelocityCommand(CommandTerm):
     self, dt: float | torch.Tensor, env_ids: torch.Tensor | None = None
   ) -> None:
     super().compute(dt, env_ids)
-    if self._joystick_enabled is not None and self._joystick_enabled.value:
-      assert self._joystick_get_env_idx is not None
-      idx = self._joystick_get_env_idx()
-      for i, s in enumerate(self._joystick_sliders):
-        self.vel_command_b[idx, i] = s.value
-      if self._ride_height_slider is not None and self.ride_height is not None:
-        self.ride_height[idx] = self._ride_height_slider.value
+    self._apply_joystick()
+    self._advance_heading_ref(dt, env_ids)
+
+  def _apply_joystick(self) -> None:
+    """Copy the viewer sliders into the selected environment's command."""
+    if self._joystick_enabled is None or not self._joystick_enabled.value:
+      return
+    assert self._joystick_get_env_idx is not None
+    idx = self._joystick_get_env_idx()
+    for i, slider in enumerate(self._joystick_sliders):
+      self.vel_command_b[idx, i] = slider.value
+    if self._ride_height_slider is not None and self.ride_height is not None:
+      self.ride_height[idx] = self._ride_height_slider.value
+
+  def _advance_heading_ref(
+    self,
+    dt: float | torch.Tensor,
+    env_ids: torch.Tensor | None,
+  ) -> None:
+    """Snap a new command to the current yaw, or integrate the yaw command.
+
+    A resampled step is not also integrated. Near vertical the measured yaw
+    is left unused, and the flag is cleared so a later upright pose does not
+    adopt that swerve as the new reference.
+    """
+    ids: slice | torch.Tensor = slice(None) if env_ids is None else env_ids
+    omega = self.vel_command_b[ids, 2]
+    step = dt[ids] if isinstance(dt, torch.Tensor) else dt
+    # A full-env index is a view of the flag buffer. Copy it before the clear.
+    marked = self._heading_needs_reset[ids].clone()
+    snap = marked & self._heading_is_usable()[ids]
+    current = self.heading_ref[ids]
+    advanced = wrap_to_pi(current + omega * step)
+    updated = torch.where(
+      snap,
+      self.robot.data.heading_w[ids],
+      torch.where(~marked, advanced, current),
+    )
+    self.heading_ref[ids] = updated
+    self._heading_needs_reset[ids] = False
+
+  def _heading_is_usable(self) -> torch.Tensor:
+    """True when body +X is far enough from vertical to define yaw."""
+    forward = quat_apply(
+      self.robot.data.root_link_quat_w, self.robot.data.forward_vec_b
+    )
+    length = torch.linalg.vector_norm(forward[:, :2], dim=-1)
+    return length >= HEADING_FLAT_MIN
 
   # Visualization.
 
   def _debug_vis_impl(self, visualizer: "DebugVisualizer") -> None:
-    """Draw velocity command and actual velocity arrows."""
+    """Draw velocity arrows and the integrated heading reference."""
     env_indices = visualizer.get_env_indices(self.num_envs)
     if not env_indices:
       return
 
     cmds = self.command.cpu().numpy()
+    headings = self.heading_ref.detach().cpu().numpy()
     base_pos_ws = self.robot.data.root_link_pos_w.cpu().numpy()
     base_quat_w = self.robot.data.root_link_quat_w
     base_mat_ws = matrix_from_quat(base_quat_w).cpu().numpy()
@@ -579,6 +695,28 @@ class UniformVelocityCommand(CommandTerm):
       visualizer.add_arrow(
         act_ang_from, act_ang_to, color=(0.0, 1.0, 0.4, 0.7), width=0.015
       )
+      self._add_heading_arrow(
+        visualizer, base_pos_w, float(headings[batch]), scale, z_offset
+      )
+
+  def _add_heading_arrow(
+    self,
+    visualizer: "DebugVisualizer",
+    base_pos_w: np.ndarray,
+    heading: float,
+    scale: float,
+    z_offset: float,
+  ) -> None:
+    """Draw the heading reference as a horizontal world arrow.
+
+    Velocity arrows rotate with the body. This one stays on the reference
+    yaw, so a swerve leaves it pointing the way the robot should face.
+    """
+    start = np.array([base_pos_w[0], base_pos_w[1], base_pos_w[2] + z_offset])
+    direction = np.array([np.cos(heading), np.sin(heading), 0.0]) * scale
+    visualizer.add_arrow(
+      start, start + direction, color=(1.0, 0.55, 0.1, 0.9), width=0.02
+    )
 
 
 @dataclass(kw_only=True)
@@ -614,8 +752,15 @@ class UniformVelocityCommandCfg(CommandTermCfg):
   """Maximum |forward command| in m/s, keyed by sub-terrain name.
 
   The draw stays inside ``ranges.lin_vel_x``, then this ceiling cuts it.
-  Yaw is unchanged. ``None``, an empty map, or a scene with no generator
-  leaves the range alone. A name missing from the map uses the global max."""
+  ``None``, an empty map, or a scene with no generator leaves the range
+  alone. A name missing from the map uses the global max."""
+  ang_vel_z_ceiling: dict[str, float] | None = None
+  """Maximum |yaw command| in rad/s, keyed by sub-terrain name.
+
+  The draw stays inside ``ranges.ang_vel_z``, then this ceiling cuts it.
+  Standing turns use the same window. ``None``, an empty map, or a scene
+  with no generator leaves the range alone. A name missing from the map
+  uses the global max. A column change clamps the live yaw on the next step."""
   zero_ang_vel_prob: float = 0.0
   """Chance a resampled yaw rate is set to 0. Independent of standing.
 

@@ -12,6 +12,7 @@ from walter_rl.tasks.velocity.mdp.knee_actions import (
   AbsoluteKneeSinAction,
   KneeTumbleAction,
 )
+from walter_rl.tasks.velocity.mdp.waist_action import WaistPositionAction
 from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityAction
 
 
@@ -66,6 +67,8 @@ def _term_error_label(term: object) -> str | None:
     return "mean knee"
   if isinstance(term, JointVelocityAction):
     return "mean knee"
+  if isinstance(term, WaistPositionAction):
+    return "mean waist"
   if isinstance(term, JointPositionAction):
     return "mean hip"
   return None

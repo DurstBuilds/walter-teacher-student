@@ -270,16 +270,90 @@
       text-shadow: 0 0 8px var(--glow-soft);
     }
 
+    .terrain-grid {
+      --terrain-fields: 2;
+      --terrain-label: max-content;
+    }
+
+    .terrain-grid .column-head,
+    .terrain-grid .row {
+      display: grid;
+      grid-template-columns: var(--terrain-label) minmax(0, 1fr);
+      column-gap: 0.75rem;
+      align-items: center;
+    }
+
     .column-head {
       display: flex;
-      align-items: baseline;
+      align-items: flex-end;
       justify-content: space-between;
       gap: 0.75rem;
     }
 
-    .column-head span:last-child {
-      letter-spacing: 0.08em;
+    .column-head > span:first-child,
+    .terrain-grid .row > .check {
+      white-space: nowrap;
+    }
+
+    .ceiling-titles,
+    .ceilings {
+      display: grid;
+      grid-template-columns: repeat(var(--terrain-fields, 2), minmax(0, 7.6rem));
+      justify-content: end;
+      align-items: end;
+      gap: 0.4rem;
+      min-width: 0;
+      width: 100%;
+    }
+
+    .ceiling-titles > span,
+    .ceilings .stepper {
+      width: 100%;
+      max-width: 7.6rem;
+      min-width: 0;
+    }
+
+    .ceiling-titles > span {
+      letter-spacing: 0.06em;
+      line-height: 1.25;
       text-align: right;
+      overflow-wrap: anywhere;
+    }
+
+    .ceiling-titles .scale-title {
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      gap: 0.2rem;
+    }
+
+    .ceiling-titles .scale-title > span {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .ceiling-titles .scale-title button {
+      min-width: 1.15rem;
+      padding: 0.05rem 0.2rem;
+    }
+
+    .ceilings .stepper {
+      justify-content: flex-end;
+    }
+
+    .ceilings input[type="number"] {
+      width: 100%;
+      max-width: 7.6rem;
+      min-width: 0;
+    }
+
+    .row > .check {
+      flex: 0 0 auto;
+      white-space: nowrap;
+    }
+
+    .terrain-grid .note {
+      grid-column: 1 / -1;
     }
 
     .note {
@@ -299,6 +373,27 @@
 
     .row-label, .check {
       letter-spacing: 0.04em;
+    }
+
+    .row.is-sub .row-label {
+      display: inline-block;
+      margin-left: 0.85rem;
+      padding-left: 0.7rem;
+      border-left: 2px solid var(--line);
+      letter-spacing: 0.08em;
+    }
+
+    .hint.is-sub {
+      margin-left: 0.85rem;
+      padding-left: 0.7rem;
+    }
+
+    .row-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 0.55rem;
+      flex: 0 0 auto;
     }
 
     .stepper, .pair, .extras, .add-row, .preset-actions, .mode {
@@ -741,10 +836,29 @@
     let saveQueued = false;
     let polling = false;
     let appearanceTimer = 0;
+    let launchTimer = 0;
     let applyingFold = false;
-    // Knee tumble saturates at this raw action. Eight wheels make 28 pairs.
-    const TUMBLE_THRESHOLD = 2;
+    // Knee tumble starts at this raw action. Eight wheels make 28 pairs.
+    const TUMBLE_THRESHOLD = 1;
     const WHEEL_PAIR_COUNT = 28;
+
+    /** Spin threshold from the Simulation tab, or the code default. */
+    function kneeTumbleThreshold() {
+      const sim = state.values && state.values.simulation;
+      const value = sim ? Number(sim.knee_tumble_threshold) : TUMBLE_THRESHOLD;
+      return Number.isFinite(value) ? value : TUMBLE_THRESHOLD;
+    }
+
+    /** True on the 10-D knee-velocity controller. */
+    function isKneeVelocity() {
+      const sim = state.values && state.values.simulation;
+      return Boolean(sim && sim.action_space === "knee_velocity");
+    }
+
+    /** Axis title, including one that follows the selected controller. */
+    function plotAxisLabel(spec) {
+      return typeof spec.xLabel === "function" ? spec.xLabel() : spec.xLabel;
+    }
 
     /** Kernel widths on each side of a gaussian, enough for the tails to meet the baseline. */
     const GAUSS_PLOT_WIDTHS = 3;
@@ -764,6 +878,13 @@
         domain: (p) => gaussDomain(p.std),
         note: "weight × exp(−error² / width²)",
         sample: (x, p) => p.weight * gauss(x, p.std),
+      },
+      heading_error: {
+        title: "HEADING ERROR",
+        xLabel: "HEADING ERROR (rad)",
+        domain: [-Math.PI, Math.PI],
+        note: "weight × (1 − cos error). Aligned is 0, reversed is 2 × weight",
+        sample: (x, p) => p.weight * (1 - Math.cos(x)),
       },
       combined_tracking: {
         title: "COMBINED TRACKING",
@@ -793,6 +914,16 @@
         note: "weight × (1 − cos tilt). Level is 0, upside down is 2 × weight",
         sample: (x, p) => p.weight * (1 - Math.cos(x)),
       },
+      backward_pitch: {
+        title: "BACKWARD PITCH",
+        xLabel: "NOSE-UP PITCH (rad)",
+        domain: [-0.5, Math.PI],
+        note: (p) => `weight × relu(pitch − ${formatTick(p.deadzone)})² while tumbling on stairs, the terrace, or a speed bump. Nose-down pitch is 0`,
+        sample: (x, p) => {
+          const excess = Math.max(x - (Number(p.deadzone) || 0), 0);
+          return p.weight * excess * excess;
+        },
+      },
       wheel_wheel_collision: {
         title: "WHEEL COLLISION",
         xLabel: "TOUCHING WHEEL PAIRS",
@@ -805,6 +936,13 @@
         xLabel: "ACTION CHANGE (L2)",
         domain: [0, 2],
         note: "weight × (change in the raw action)². The tumble column is left out",
+        sample: (x, p) => p.weight * x * x,
+      },
+      tumble_action_rate_l2: {
+        title: "TUMBLE ACTION RATE",
+        xLabel: "TUMBLE ACTION CHANGE",
+        domain: [0, 4],
+        note: "weight × (change in the raw tumble action)². A controller without knee tumble stays at 0",
         sample: (x, p) => p.weight * x * x,
       },
       limb_torque_l2: {
@@ -846,14 +984,21 @@
         title: "HIP POSE",
         xLabel: "HIP ANGLE (rad)",
         domain: [-1.3, 1.3],
-        note: "weight × mean of the four squared hip angles. Zero is the thigh hanging down. Also zero while tumbling on stairs or a speed bump",
+        note: "weight × mean of the four squared hip angles × the column reward scale when Hip pose is listed on the Terrain tab. Zero is the thigh hanging down. Also zero while tumbling",
         sample: (x, p) => p.weight * x * x,
+      },
+      hip_inward: {
+        title: "HIP INWARD",
+        xLabel: "INWARD HIP ANGLE (rad)",
+        domain: [0, 1.3],
+        note: "weight × mean of the four squared inward hip angles. Outward splay and a vertical thigh are 0. Front inward is a positive hip angle. Rear inward is a negative hip angle",
+        sample: (x, p) => p.weight * Math.max(x, 0) ** 2,
       },
       shin_level: {
         title: "SHIN LEVEL",
         xLabel: "WORLD SHIN ANGLE (rad)",
         domain: [-Math.PI, Math.PI],
-        note: "weight × mean of asin(sin(hip + axis sign × knee))². Zero when each shin is parallel to the ground, including a half turn. Also zero while tumbling on stairs or a speed bump",
+        note: "weight × mean of asin(sin(hip + axis sign × knee))² × the column reward scale when Shin level is listed on the Terrain tab. Zero when each shin is parallel to the ground, including a half turn. Also zero while tumbling",
         sample: (x, p) => {
           const s = Math.max(-1, Math.min(1, Math.sin(x)));
           return p.weight * Math.asin(s) ** 2;
@@ -863,29 +1008,55 @@
         title: "CLIMB PROGRESS",
         xLabel: "FORWARD SPEED (m/s)",
         domain: [0, 2],
-        note: (p) => `weight × (1 − exp(−speed / ${formatTick(p.speed)})). Ceils near the weight. Needs a positive forward command on a bump, stairs, or cubes, and a scan span of at least ${formatTick(p.min_height)} m`,
+        note: (p) => `weight × (1 − exp(−speed / ${formatTick(p.speed)})). Ceils near the weight. On only while the tumble action is above ${formatTick(kneeTumbleThreshold())}. Needs a positive forward command on a bump, inverse stairs, the terrace, or cubes, and an upward step of at least ${formatTick(p.min_height)} m under the robot or one cell outside it. A drop stays at 0. Stairs down stay at 0`,
         sample: (x, p) => p.weight * (1 - Math.exp(-Math.max(x, 0) / Math.max(Number(p.speed) || 0, 1e-6))),
       },
       predictive_tumble: {
         title: "PREDICTIVE TUMBLE",
-        xLabel: "TUMBLE ACTION",
-        domain: [-1, 4],
-        note: (p) => `weight × action, capped at 3. On while the forward command is at least 0.2 m/s and the scan ahead of the torso has an upward step of at least ${formatTick(p.step_radii)} wheel radii. Downward steps stay at 0`,
-        sample: (x, p) => p.weight * Math.min(x, 3),
+        xLabel: () => (isKneeVelocity() ? "MEAN SIGNED KNEE ACTION" : "TUMBLE ACTION"),
+        domain: (p) => {
+          const cap = Math.max(Number(p.action_cap) || 0, 0);
+          if (isKneeVelocity()) return [-(cap + 1), cap + 1];
+          const end = Math.max(cap, kneeTumbleThreshold()) + 1;
+          return [-1, end];
+        },
+        note: (p) => {
+          const cap = formatTick(p.action_cap);
+          const gate = `On while the forward command is at least 0.2 m/s and the scan ahead of the torso has an upward step of at least ${formatTick(p.step_radii)} wheel radii. Downward steps stay at 0`;
+          if (isKneeVelocity()) {
+            return `weight × the mean of four signed knee actions, each capped at ${cap}. The curve is that mean when the four knees agree, and it crosses zero at zero. A forward tumble is positive and an anti-tumble is negative. Front-left and back-right need a negative action. ${gate}`;
+          }
+          return `weight × (action − ${formatTick(kneeTumbleThreshold())}), capped at ${cap}. Positive only above the knee tumble threshold. ${gate}`;
+        },
+        sample: (x, p) => {
+          const capped = Math.min(x, Number(p.action_cap) || 0);
+          if (isKneeVelocity()) return p.weight * capped;
+          return p.weight * (capped - kneeTumbleThreshold());
+        },
       },
       flat_tumble: {
         title: "FLAT TUMBLE",
         xLabel: "TUMBLE ACTION",
-        domain: [-4, 4],
-        note: (p) => `weight × |action| on every terrain when the scan span is under ${formatTick(p.min_height)} m. Waves ignore the scan. A taller object elsewhere returns 0`,
-        sample: (x, p) => p.weight * Math.abs(x),
+        domain: () => [-2, Math.max(4, kneeTumbleThreshold() + 1)],
+        note: (p) => `weight × |action| when the action is above ${formatTick(kneeTumbleThreshold())} and the scan span under the robot, plus one cell and three cells farther forward, is under ${formatTick(p.min_height)} m. Waves ignore the scan. A taller object beyond that window does not count. At or below the threshold, and a taller object in that window, the term is 0`,
+        sample: (x, p) => (x > kneeTumbleThreshold() ? p.weight * Math.abs(x) : 0),
       },
       tumble_switch: {
         title: "TUMBLE SWITCH",
         xLabel: "TUMBLE ACTION",
         domain: [-2, 6],
-        note: "weight when this action is above 2 and the previous action was not. Staying on the same side of the threshold is 0. Crossing every step pays the weight every step",
+        note: "weight when this action is above 1 and the previous action was not. Staying on the same side of the threshold is 0. Crossing every step pays the weight every step",
         sample: (x, p) => (x > TUMBLE_THRESHOLD ? p.weight : 0),
+      },
+      tumble_wheel_speed: {
+        title: "TUMBLE WHEEL SPEED",
+        xLabel: "RMS WHEEL COMMAND (rad/s)",
+        domain: (p) => gaussDomain(p.std),
+        note: (p) => `weight × (1 − exp(−command² / ${formatTick(p.std)}²)) while the tumble action is above 1. Uses the commanded wheel speed, not the measured axle rate. At or below 1, and with no tumble action, the term is 0`,
+        sample: (x, p) => {
+          const width = Math.max(Number(p.std) || 0, 1e-6);
+          return p.weight * (1 - Math.exp(-(x * x) / (width * width)));
+        },
       },
       stand_still: {
         title: "STAND STILL",
@@ -900,6 +1071,13 @@
         domain: [-0.4, 0.8],
         note: "weight when body forward speed is below 0.1 m/s and the forward command is above 0.2 m/s. Otherwise 0",
         sample: (x, p) => (x < 0.1 ? p.weight : 0),
+      },
+      cost_of_transport: {
+        title: "COST OF TRANSPORT",
+        xLabel: "COST OF TRANSPORT",
+        domain: [0, 2],
+        note: "weight × cost. Cost is mechanical power / (mass × g × commanded speed). Commanded speed is at least 0.1 m/s. A negative weight penalizes it. While a Curriculum ramp lists this weight, that ramp owns the value",
+        sample: (x, p) => p.weight * Math.max(x, 0),
       },
     };
 
@@ -935,6 +1113,9 @@
     $("mode-new").addEventListener("click", () => setMode("new"));
     $("mode-resume").addEventListener("click", () => setMode("resume"));
     $("checkpoint").addEventListener("change", syncRename);
+    $("run-name").addEventListener("input", rememberLaunch);
+    $("run-name").addEventListener("change", saveLaunch);
+    window.addEventListener("pagehide", saveLaunch);
     document.querySelectorAll(".theme-slide button").forEach((button) => {
       button.addEventListener("click", () => applyTheme(button.dataset.theme));
     });
@@ -1060,13 +1241,30 @@
       $("iterations").value = String(catalog.defaults.train_iterations);
     }
 
-    /** Restore the robots, updates, processor, and run suffix from the last start. */
+    /** Restore the robots, updates, processor, and run suffix from the last save. */
     function applyLaunch(launch) {
       if (!launch) return;
       if (launch.num_envs) $("robots").value = String(launch.num_envs);
       if (launch.max_iterations) $("iterations").value = String(launch.max_iterations);
       if (launch.device) $("device").value = launch.device;
       if (typeof launch.run_name === "string") $("run-name").value = launch.run_name;
+    }
+
+    /** Keep the typed run suffix for the next time the panel opens. */
+    function rememberLaunch() {
+      clearTimeout(launchTimer);
+      launchTimer = setTimeout(saveLaunch, 150);
+    }
+
+    /** Write the current run suffix without starting a session. */
+    function saveLaunch() {
+      clearTimeout(launchTimer);
+      fetch("/api/launch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ run_name: $("run-name").value.trim() }),
+        keepalive: true,
+      }).catch(() => {});
     }
 
     /** Replace a select with id/label options. */
@@ -1193,21 +1391,32 @@
       }
     }
 
-    /** Column switches with a forward-speed ceiling on the right, then the shape fields. */
+    /** Column switches with reward scales, then the two command ceilings, then the shape fields. */
     function renderTerrain(root, fields) {
       const columns = fields.filter((field) => field.group === "Columns" && field.role === "enabled");
       if (!columns.length) {
         renderGrouped(root, fields);
         return;
       }
-      root.append(columnHead());
+      const scaleField = fields.find((field) => field.kind === "reward_scales");
+      const grid = document.createElement("div");
+      grid.className = "terrain-grid";
+      grid.style.setProperty(
+        "--terrain-fields",
+        String(rewardScaleList(scaleField).length + 2),
+      );
+      grid.append(columnHead(scaleField));
       for (const field of fields) {
-        if (field.group === "Columns" && field.kind === "note") root.append(renderNote(field));
+        if (field.group === "Columns" && field.kind === "note") grid.append(renderNote(field));
       }
       for (const enabled of columns) {
         const ceiling = fields.find((field) => field.role === "ceiling" && field.term === enabled.term);
-        root.append(renderColumn(enabled, ceiling));
+        const yawCeiling = fields.find((field) => field.role === "yaw_ceiling" && field.term === enabled.term);
+        grid.append(renderColumn(enabled, ceiling, yawCeiling, scaleField));
       }
+      root.append(grid);
+      alignTerrainColumns(grid);
+      if (scaleField) root.append(addRewardScaleRow(scaleField));
       let group = "";
       for (const field of fields) {
         if (field.group === "Columns") continue;
@@ -1219,20 +1428,61 @@
       }
     }
 
-    /** Column title and the ceiling title that sits over the steppers. */
-    function columnHead() {
+    /** Give every terrain row the same label column and the same box widths. */
+    function alignTerrainColumns(grid) {
+      let widest = 0;
+      const head = grid.querySelector(".column-head > span:first-child");
+      if (head) widest = Math.max(widest, head.scrollWidth);
+      for (const label of grid.querySelectorAll(".row > .check")) {
+        widest = Math.max(widest, label.scrollWidth);
+      }
+      grid.style.setProperty("--terrain-label", widest + "px");
+    }
+
+    /** Terrain-column title, reward-scale titles, then the two command ceilings. */
+    function columnHead(scaleField) {
       const node = document.createElement("p");
       node.className = "group-label column-head";
       const left = document.createElement("span");
-      left.textContent = "-- COLUMNS --";
-      const right = document.createElement("span");
-      right.textContent = "VELOCITY COMMAND CEILING";
-      node.append(left, right);
+      left.textContent = "-- TERRAIN COLUMNS --";
+      const titles = document.createElement("span");
+      titles.className = "ceiling-titles";
+      const labels = rewardScaleLabels();
+      for (const item of rewardScaleList(scaleField)) {
+        titles.append(rewardScaleTitle(scaleField, item.reward, labels[item.reward] || item.reward));
+      }
+      for (const text of ["VELOCITY COMMAND CEILING", "ANGULAR VELOCITY COMMAND CEILING"]) {
+        const title = document.createElement("span");
+        title.textContent = text;
+        titles.append(title);
+      }
+      node.append(left, titles);
       return node;
     }
 
-    /** One terrain checkbox with its ceiling stepper on the right. */
-    function renderColumn(enabled, ceiling) {
+    /** One reward-scale heading with a remove control. */
+    function rewardScaleTitle(scaleField, reward, label) {
+      const title = document.createElement("span");
+      title.className = "scale-title";
+      const text = document.createElement("span");
+      text.textContent = label.toUpperCase() + " SCALE";
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "text-btn";
+      remove.textContent = "X";
+      remove.setAttribute("aria-label", "Remove " + label + " scale");
+      remove.addEventListener("click", () => {
+        const copy = rewardScaleList(scaleField).filter((item) => item.reward !== reward);
+        setPath(state.values, scaleField.path, copy);
+        changed();
+        renderFields();
+      });
+      title.append(text, remove);
+      return title;
+    }
+
+    /** One terrain checkbox with reward scales, then the command ceilings. */
+    function renderColumn(enabled, ceiling, yawCeiling, scaleField) {
       const row = document.createElement("div");
       row.className = "row";
       const label = document.createElement("label");
@@ -1246,12 +1496,111 @@
       });
       label.append(box, document.createTextNode(" " + enabled.label.toUpperCase()));
       row.append(label);
-      if (ceiling) {
-        row.append(stepper(ceiling, getPath(state.values, ceiling.path), (value) => {
-          setPath(state.values, ceiling.path, value);
-        }));
+      const ceilings = document.createElement("div");
+      ceilings.className = "ceilings";
+      for (const item of rewardScaleList(scaleField)) {
+        ceilings.append(rewardScaleInput(scaleField, item, enabled.term, enabled.label));
       }
+      if (ceiling) ceilings.append(ceilingStepper(ceiling));
+      if (yawCeiling) ceilings.append(ceilingStepper(yawCeiling));
+      if (ceilings.childElementCount) row.append(ceilings);
       return row;
+    }
+
+    /** One column's scale for one listed reward. */
+    function rewardScaleInput(scaleField, item, column, columnLabel) {
+      const field = {
+        label: columnLabel + " " + (rewardScaleLabels()[item.reward] || item.reward) + " scale",
+        min: scaleField.min,
+        max: scaleField.max,
+        step: scaleField.step,
+        default: 0,
+      };
+      const value = item.scales && item.scales[column] != null ? item.scales[column] : 0;
+      return ceilingStepperValue(field, value, (next) => {
+        const copy = rewardScaleList(scaleField).map((entry) => ({
+          reward: entry.reward,
+          scales: { ...(entry.scales || {}) },
+        }));
+        const target = copy.find((entry) => entry.reward === item.reward);
+        target.scales[column] = next;
+        setPath(state.values, scaleField.path, copy);
+      });
+    }
+
+    /** Dropdown of rewards that are not yet scaled, then + REWARD. */
+    function addRewardScaleRow(scaleField) {
+      const row = document.createElement("div");
+      row.className = "add-row";
+      const used = new Set(rewardScaleList(scaleField).map((item) => item.reward));
+      const available = (state.schema.reward_scale_targets || []).filter((item) => !used.has(item.id));
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "Reward to scale by terrain");
+      if (available.length === 0) {
+        const option = document.createElement("option");
+        option.textContent = "All rewards are scaled";
+        select.append(option);
+        select.disabled = true;
+      } else {
+        for (const item of available) {
+          const option = document.createElement("option");
+          option.value = item.id;
+          option.textContent = item.label.toUpperCase();
+          select.append(option);
+        }
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "text-btn";
+      button.textContent = "+ REWARD";
+      button.disabled = available.length === 0;
+      button.addEventListener("click", () => {
+        if (!select.value) return;
+        const copy = rewardScaleList(scaleField).map((entry) => ({
+          reward: entry.reward,
+          scales: { ...(entry.scales || {}) },
+        }));
+        const scales = {};
+        for (const column of state.schema.fields) {
+          if (column.role === "enabled" && column.tab === "terrain") scales[column.term] = 1;
+        }
+        copy.push({ reward: select.value, scales });
+        setPath(state.values, scaleField.path, copy);
+        changed();
+        renderFields();
+      });
+      row.append(select, button);
+      return withHint(row, scaleField);
+    }
+
+    /** Reward id to label, from the terrain scale catalog. */
+    function rewardScaleLabels() {
+      const labels = {};
+      for (const item of state.schema.reward_scale_targets || []) labels[item.id] = item.label;
+      return labels;
+    }
+
+    /** Current terrain reward-scale list. */
+    function rewardScaleList(scaleField) {
+      if (!scaleField) return [];
+      return getPath(state.values, scaleField.path) || [];
+    }
+
+    /** One terrain-column number, with no plus or minus buttons. */
+    function ceilingStepper(field) {
+      return ceilingStepperValue(field, getPath(state.values, field.path), (value) => {
+        setPath(state.values, field.path, value);
+      });
+    }
+
+    /** One terrain-column number bound to a caller-supplied value. */
+    function ceilingStepperValue(field, value, apply) {
+      const wrap = document.createElement("div");
+      wrap.className = "stepper";
+      const input = numberInput(field, value);
+      bindStepper(input, [], field, apply);
+      wrap.append(input);
+      return wrap;
     }
 
     /** Active terms, an add menu, then the height scan. */
@@ -1469,25 +1818,16 @@
       row.className = "row";
       const overridden = isCurriculumTarget(field.path);
       if (overridden) row.classList.add("is-curriculum");
-      const label = labelSpan(field.label);
-      if (overridden) {
-        const wrap = document.createElement("div");
-        wrap.style.display = "flex";
-        wrap.style.flexDirection = "column";
-        wrap.style.gap = "0.15rem";
-        wrap.append(label, curriculumBadge());
-        row.append(wrap);
-      } else {
-        row.append(label);
-      }
-      const controls = document.createElement("div");
-      controls.className = "stepper";
+      row.append(labelSpan(field.label));
+      const actions = document.createElement("div");
+      actions.className = "row-actions";
+      if (overridden) actions.append(curriculumBadge());
       const term = rewardPlotTerm(field);
-      if (term) controls.append(plotButton(term, field.label));
-      controls.append(stepper(field, getPath(state.values, field.path), (value) => {
+      if (term) actions.append(plotButton(term, field.label));
+      actions.append(stepper(field, getPath(state.values, field.path), (value) => {
         setPath(state.values, field.path, value);
       }));
-      row.append(controls);
+      row.append(actions);
       return withHint(row, field);
     }
 
@@ -1497,6 +1837,13 @@
       node.className = "curriculum-badge";
       node.textContent = "CURRICULUM";
       return node;
+    }
+
+    /** True when this row is indented under the setting it tunes. */
+    function isSupportingSetting(field) {
+      const path = field.path || [];
+      if (field.role === "floor") return true;
+      return path[0] === "rewards" && path.length === 3 && path[2] !== "weight";
     }
 
     /** True when this field path is listed under curriculum.ramps. */
@@ -1847,11 +2194,13 @@
 
     /** Attach a hint under a control when the schema has one. */
     function withHint(node, field) {
+      const supporting = isSupportingSetting(field);
+      if (supporting && node.classList) node.classList.add("is-sub");
       if (!field.hint) return node;
       const wrap = document.createElement("div");
       wrap.append(node);
       const hint = document.createElement("p");
-      hint.className = "hint";
+      hint.className = supporting ? "hint is-sub" : "hint";
       hint.textContent = field.hint;
       wrap.append(hint);
       return wrap;
@@ -2283,7 +2632,7 @@
       const params = state.values.rewards[state.plotTerm] || {};
       $("plot-title").textContent = spec.title;
       $("plot-note").textContent = typeof spec.note === "function" ? spec.note(params) : spec.note;
-      $("plot-canvas").setAttribute("aria-label", "Reward per step versus " + spec.xLabel);
+      $("plot-canvas").setAttribute("aria-label", "Reward per step versus " + plotAxisLabel(spec));
       paintRewardPlot(sampleReward(spec, params), spec);
     }
 
@@ -2418,7 +2767,7 @@
       context.font = "12px ui-monospace, monospace";
       context.textAlign = "center";
       context.textBaseline = "alphabetic";
-      context.fillText(spec.xLabel, (frame.left + frame.right) / 2, frame.bottom + 38);
+      context.fillText(plotAxisLabel(spec), (frame.left + frame.right) / 2, frame.bottom + 38);
       context.save();
       context.translate(14, (frame.top + frame.bottom) / 2);
       context.rotate(-Math.PI / 2);

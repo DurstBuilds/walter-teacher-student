@@ -2,10 +2,11 @@
 name: add-reward
 description: >-
   Adds a privileged-teacher reward term and wires its weight through the
-  reward builder, the Rewards panel, the kernel plot, and the README. Use
-  when adding a reward, a penalty, a reward weight, or a kernel width, or
-  when changing how an existing reward is computed. Keeps checkpoint
-  playback of older policies on the same actor shape.
+  reward builder, the Rewards and Terrain panels (optional per-column scale),
+  the kernel plot, and the README. Use when adding a reward, a penalty, a
+  reward weight, a kernel width, or per-terrain scaling. Use when changing
+  how an existing reward is computed. Keeps checkpoint playback of older
+  policies on the same actor shape.
 ---
 
 # Add a reward
@@ -47,13 +48,30 @@ In `src/walter_rl/panel/overlay.py`:
 
 Do not add the term to `layout_fingerprint`, `apply_policy_shape`, or `install_checkpoint_policy`. `apply_policy_shape` leaves rewards as built. `play.py` installs the checkpoint shape first, then `apply_playback_rewards` writes the armed weights for the Viser bars. Keep that order. Do not call `apply_env` on a play scene.
 
+## Per-terrain scaling
+
+The Terrain tab can multiply a reward on each column independently. Scaling is optional: rewards not listed there keep the global weight on every column.
+
+`reward_scale_targets()` in `overlay.py` builds the picker from every Rewards-tab weight field. A new weight row needs no extra Terrain registration to become selectable.
+
+`_apply_reward_scales` wraps a listed reward with `wrap_terrain_scale` and writes `terrain_scale` from the overlay. An unlisted reward calls `unwrap_terrain_scale` and drops `terrain_scale`. Do not multiply by column inside the reward function; `TerrainScaledReward` in `rewards.py` handles it.
+
+When the term should start listed at scale 0 on every column (hip pose and shin level today):
+
+- Append `{"reward": "<id>", "scales": ...}` to `_default_reward_scales()` using `TEACHER_T_POSE_REWARD_SCALE` (0.0) for each column in `_COLUMNS`.
+- Register the same wrap and `terrain_scale` map in `_install_default_terrain_scales` in `env_cfgs.py`.
+
+When it should stay off the default list, leave those two helpers unchanged. A user who adds it on the Terrain tab gets scale 1 on every column (the UI default).
+
+If the kernel plot should mention column scaling, extend the `REWARD_PLOTS` note like the hip-pose and shin-level entries.
+
 ## README
 
-Add a row to the reward-weight table in section 4, and one sentence on what the raw term returns. Update the Rewards row of the panel table when the new field is not a plain weight (a new width, threshold, or speed).
+Add a row to the reward-weight table in section 4, and one sentence on what the raw term returns. Update the Rewards row of the panel table when the new field is not a plain weight (a new width, threshold, or speed). When the term joins the default Terrain list at scale 0, say so in the Terrain panel table and in section 4 where column scales are explained.
 
 ## Check
 
-Run `uv run scripts/check_panel_config.py`. A default overlay must not change a freshly built teacher config. Do not weaken that no-op check, and do not put reward weights into the fingerprint to make playback "match."
+Run `uv run scripts/check_panel_config.py`. A default overlay must not change a freshly built teacher config. Do not weaken that no-op check, and do not put reward weights into the fingerprint to make playback "match." That script also checks terrain reward scales: a listed term takes `terrain_scale`, an added list entry applies, and removing an entry unwraps the reward.
 
 Playback of an older policy is intact when:
 

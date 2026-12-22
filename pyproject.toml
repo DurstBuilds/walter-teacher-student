@@ -12,6 +12,7 @@ dependencies = [
   "rsl-rl-lib==5.4.2",
   "tensorboard>=2.20.0",
   "tensordict",
+  "websockets>=13",
 ]
 
 [tool.uv.sources]

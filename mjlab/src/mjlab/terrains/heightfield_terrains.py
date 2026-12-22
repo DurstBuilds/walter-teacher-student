@@ -558,6 +558,8 @@ class HfWaveTerrainCfg(SubTerrainCfg):
   """Min and max wave amplitude, in meters. Interpolated by difficulty."""
   num_waves: int = 1
   """Number of complete wave cycles along the terrain length."""
+  wavelength: float | None = None
+  """Wavelength in meters. ``None`` keeps ``num_waves`` cycles across the tile."""
   horizontal_scale: float = 0.1
   """Heightfield grid resolution along x and y, in meters per cell."""
   vertical_scale: float = 0.005
@@ -573,8 +575,10 @@ class HfWaveTerrainCfg(SubTerrainCfg):
   ) -> TerrainOutput:
     body = spec.body("terrain")
 
-    if self.num_waves <= 0:
+    if self.wavelength is None and self.num_waves <= 0:
       raise ValueError(f"Number of waves must be positive. Got: {self.num_waves}")
+    if self.wavelength is not None and self.wavelength <= 0:
+      raise ValueError(f"Wavelength must be positive. Got: {self.wavelength}")
 
     if self.border_width > 0 and self.border_width < self.horizontal_scale:
       raise ValueError(
@@ -597,7 +601,7 @@ class HfWaveTerrainCfg(SubTerrainCfg):
       inner_length_pixels = length_pixels - 2 * border_pixels
 
       amplitude_pixels = int(0.5 * amplitude / self.vertical_scale)
-      wave_length = inner_length_pixels / self.num_waves
+      wave_length = self._wave_length_pixels(inner_length_pixels)
       wave_number = 2 * np.pi / wave_length
 
       x = np.arange(0, inner_width_pixels)
@@ -614,7 +618,7 @@ class HfWaveTerrainCfg(SubTerrainCfg):
       ] = np.rint(hf_raw).astype(np.int16)
     else:
       amplitude_pixels = int(0.5 * amplitude / self.vertical_scale)
-      wave_length = length_pixels / self.num_waves
+      wave_length = self._wave_length_pixels(length_pixels)
       wave_number = 2 * np.pi / wave_length
 
       x = np.arange(0, width_pixels)
@@ -685,6 +689,12 @@ class HfWaveTerrainCfg(SubTerrainCfg):
 
     geom = TerrainGeometry(geom=hfield_geom, hfield=field)
     return TerrainOutput(origin=origin, geometries=[geom], flat_patches=flat_patches)
+
+  def _wave_length_pixels(self, span_pixels: int) -> float:
+    """Wavelength in heightfield cells, from ``wavelength`` or ``num_waves``."""
+    if self.wavelength is not None:
+      return self.wavelength / self.horizontal_scale
+    return span_pixels / self.num_waves
 
 
 @dataclass(kw_only=True)

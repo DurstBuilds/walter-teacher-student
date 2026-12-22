@@ -2,10 +2,11 @@
 
 Opens the Viser viewer with one robot and an Actions folder. Each slider
 is one raw action the privileged teacher would output. The armed panel
-chooses the action space, hip stiffness, hip damping, knee velocity gain,
-action scales, the control rate, the reward weights, and the privileged
-height scan. Command delay and reset randomization stay off so the step
-response is the servo. The scan rays match the Observations tab.
+chooses the terrain, the action space, hip stiffness, hip damping, knee
+velocity gain, action scales, the control rate, the reward weights, and
+the privileged height scan. Command delay and reset randomization stay
+off so the step response is the servo. The scan rays match the
+Observations tab.
 
 Examples:
   python scripts/debug_actions.py
@@ -20,6 +21,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from walter_rl.panel.overlay import (
   OverlayError,
   apply_debug_servos,
+  apply_debug_terrain,
   apply_playback_rewards,
   apply_privileged_scan,
   read_active,
@@ -60,6 +62,7 @@ def _build_env() -> ManagerBasedRlEnv:
   cfg.scene.num_envs = 1
   cfg.seed = 0
   try:
+    apply_debug_terrain(cfg, overlay)
     apply_debug_servos(cfg, overlay)
     apply_playback_rewards(cfg, overlay)
     apply_privileged_scan(cfg, overlay)
@@ -90,6 +93,7 @@ def _report_plant(cfg) -> None:
   drawn = "drawn" if scan.debug_vis else "hidden"
   print(
     "Teacher terrain, command delay off. "
+    f"{_stair_report(cfg)}"
     f"Hip KP {hip[0]:g} N·m/rad, KD {hip[1]:g} N·m·s/rad. "
     f"Knee KP {knee[0]:g} N·m/rad, KD {knee[1]:g} N·m·s/rad. "
     f"Wheel KD {wheel[1]:g} N·m·s/rad. "
@@ -97,6 +101,15 @@ def _report_plant(cfg) -> None:
     f"at {pattern.resolution:g} m, {drawn}.",
     flush=True,
   )
+
+
+def _stair_report(cfg) -> str:
+  """Easiest inverse-stair riser, or nothing when that column is off."""
+  generator = cfg.scene.terrain.terrain_generator
+  stair = generator.sub_terrains.get("pyramid_stairs_inv")
+  if stair is None:
+    return ""
+  return f"Easiest inverse stair {stair.step_height_range[0]:g} m. "
 
 
 def _privileged_scan(cfg):

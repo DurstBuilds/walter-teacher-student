@@ -16,6 +16,7 @@ The privileged teacher installs one named scheme from `src/walter_rl/tasks/veloc
 1. Register a new id and its `knee_terms` install on the `ACTION_SPACES` list. `install_action_space` rebuilds `cfg.actions` in full: hip, then those knee terms, then wheels. Calling it twice must replace the first install. An unknown id raises `OverlayError`.
 2. Set `use_knee_position_gain` when the panel knee position gain should hold a pose. Leave it false when the scheme forces knee stiffness to 0. Damping stays `knee_velocity_gain`.
 3. Do not special-case the new id in `play.py`, `eval_course.py`, or `eval_teacher.py`. They already call `install_checkpoint_policy`.
+4. Set `std_groups` to the hip, knee, tumble, and wheel channel counts in policy order. Use tumble `0` when the scheme has no tumble action. `expand_action_std` builds the initial-std and floor vectors from those counts. A missing or wrong count makes the Gaussian length disagree with the action dimension.
 
 ## Panel
 

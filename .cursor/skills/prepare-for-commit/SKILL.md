@@ -1,13 +1,13 @@
 ---
 name: prepare-for-commit
 description: >-
-  Stage this repository for a GitHub commit. Force-adds TensorBoard logs,
-  overlays, and layouts from the five most recently trained privileged-teacher
-  runs, plus only each run's highest model checkpoint, and the three newest
-  panel presets in each configuration tab. Leaves every other run,
-  checkpoint, video, and gitignored log unstaged. Use when the user asks to
-  prepare for commit, prepare the repo for GitHub, or stage a commit of
-  this training repo.
+  Stage this repository for a GitHub commit. Includes `.cursor/skills` and
+  `.cursor/rules`. Force-adds TensorBoard logs, overlays, and layouts from the
+  five most recently trained privileged-teacher runs, plus only each run's
+  highest model checkpoint, and the three newest panel presets in each
+  configuration tab. Leaves every other run, checkpoint, video, and gitignored
+  log unstaged. Use when the user asks to prepare for commit, prepare the repo
+  for GitHub, or stage a commit of this training repo.
 ---
 
 # Prepare for commit
@@ -41,10 +41,11 @@ When the user names particular runs in the same request, use those folders inste
 
 ```bash
 git add -A
+git add .cursor/skills .cursor/rules
 git add -f --pathspec-from-file=/tmp/walter-commit-paths.txt
 ```
 
-`git add -A` picks up source changes and still obeys `.gitignore`. The force-add is only the printed list.
+`git add -A` picks up source changes and still obeys `.gitignore`. Always stage agent skills and workspace rules under `.cursor/skills` and `.cursor/rules` (including nested scripts such as `prepare-for-commit/scripts/`). The force-add is only the printed list.
 
 Then unstage any indexed path under `logs/` that is not in that list:
 
@@ -66,4 +67,4 @@ Also unstage secrets if any were picked up: `.env`, credential files, and privat
 
 ## Finish
 
-Show `git diff --cached --stat` and `git status -sb`. Name the five run folders, each checkpoint step, the preset filenames, and that the commit was not created.
+Show `git diff --cached --stat` and `git status -sb`. Note any staged changes under `.cursor/skills` and `.cursor/rules`. Name the five run folders, each checkpoint step, the preset filenames, and that the commit was not created.

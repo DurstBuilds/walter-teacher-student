@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from walter_rl.rl.action_noise import (
+  INIT_STD_HIP,
+  INIT_STD_KNEE,
+  INIT_STD_TUMBLE,
+  INIT_STD_WAIST,
+  INIT_STD_WHEEL,
+  PER_ACTION_GAUSSIAN,
+  distribution_stds,
+)
+from walter_rl.tasks.velocity.config.walter_fs.action_spaces import DEFAULT_ACTION_SPACE
 from walter_rl.tasks.velocity.mdp.teacher_schedule import STEPS_PER_ITER
 
 _ACTOR_HIDDEN = (512, 256, 128)
@@ -86,11 +96,24 @@ def _mlp_cfg(
 
 
 def _distribution_cfg(distribution: str) -> dict:
-  """Action distribution for the actor."""
+  """Action distribution for the actor.
+
+  The 11-D vector is what a freshly built teacher already has, so a default
+  overlay writes the same ``init_std`` and ``std_min``.
+  """
   if distribution == "gaussian":
+    init_std, std_min = distribution_stds(
+      DEFAULT_ACTION_SPACE,
+      INIT_STD_HIP,
+      INIT_STD_KNEE,
+      INIT_STD_TUMBLE,
+      INIT_STD_WAIST,
+      INIT_STD_WHEEL,
+    )
     return {
-      "class_name": "GaussianDistribution",
-      "init_std": 1.0,
+      "class_name": PER_ACTION_GAUSSIAN,
+      "init_std": init_std,
+      "std_min": std_min,
       "std_type": "scalar",
     }
   raise ValueError(f"Unknown action distribution: {distribution}")

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from mjlab.entity import Entity
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor, GridPatternCfg
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
+from mjlab.tasks.velocity.mdp.velocity_command import (
+  HEADING_FLAT_MIN as _HEADING_FLAT_MIN,
+)
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, wrap_to_pi
 
 from walter_rl.assets.walter_fs.walter_constants import KNEE_TUMBLE_THRESHOLD
-from walter_rl.tasks.velocity.mdp.knee_actions import KneeTumbleAction, knee_axis_signs
+from walter_rl.tasks.velocity.mdp.knee_actions import knee_axis_signs
 from walter_rl.tasks.velocity.mdp.observations import (
   motor_torques,
   wheel_contact_flags,
@@ -26,7 +31,7 @@ _TORSO_TOUCH_N = 1.0
 _GRAVITY_MPS2 = 9.81
 _COT_SPEED_FLOOR_MPS = 0.1
 _WHEEL_RADIUS_M = 0.11
-_ACTUATED_JOINT_PATTERNS = (r".*_hip", r".*_knee", r".*_axle[12]")
+_ACTUATED_JOINT_PATTERNS = (r".*_hip", r".*_knee", r".*_axle[12]", "waist")
 _WHEEL_JOINT_PATTERN = r".*_axle[12]"
 _WHEEL_CONTACT_ATTR = "wheel_contact"
 # Stairs, the terrace, and both speed-bump columns. Flat, waves, rough, and cubes pay nothing.
@@ -37,16 +42,19 @@ _CLIMB_COLUMNS = frozenset({
   "pyramid_stairs_inv",
   "terrace_stairs",
 })
-# Climb progress also pays on the cube field. Flat, waves, and rough do not.
-_PROGRESS_COLUMNS = _CLIMB_COLUMNS | {"random_grid"}
+# Climb progress pays on bumps, inverse stairs (tumbling up), the terrace, and
+# the cube field. Pyramid stairs are a descent, so driving down them pays
+# nothing. Flat, waves, and rough do not.
+_PROGRESS_COLUMNS = (_CLIMB_COLUMNS - {"pyramid_stairs"}) | {"random_grid"}
 # Wave crests look tall in the scan. Flat tumble ignores the scan on this column.
 _WAVE_COLUMNS = frozenset({"wave"})
 _WAVE_TYPES_ATTR = "_flat_tumble_wave_flags"
-# Horizontal length of the body forward axis. Below this the nose is near
-# vertical and that axis flips, so it is not a heading.
-_HEADING_FLAT_MIN = 0.25
 _TUMBLE_ACTION = "knee_tumble"
+_KNEE_VEL_ACTION = "knee_vel"
+_WHEEL_ACTION = "wheel_vel"
 _TUMBLE_INDEX_ATTR = "_tumble_climb_action_index"
+_KNEE_VEL_SPAN_ATTR = "_knee_vel_action_span"
+_KNEE_VEL_SIGNS_ATTR = "_knee_vel_axis_signs"
 _FORWARD_PAIRS_ATTR = "_forward_step_pairs"
 # One grid cell, plus half a cell of float slack. Two cells do not pair.
 _FORWARD_PAIR_SLACK = 1.5
@@ -61,16 +69,33 @@ _STUCK_SPEED_MAX = 0.1
 TUMBLE_CLIMB_COMMAND_MIN = 0.2
 TUMBLE_CLIMB_STALL_SPEED = 0.15
 # Raw tumble action stops growing here. Past this the bonus is flat.
-PREDICTIVE_TUMBLE_ACTION_CAP = 3.0
+PREDICTIVE_TUMBLE_ACTION_CAP = 2.0
 # Forward command at or above this, with an upward step in the scan.
 PREDICTIVE_TUMBLE_COMMAND_MIN = 0.2
 # Upward step, in wheel radii, that opens the predictive tumble bonus.
 PREDICTIVE_TUMBLE_STEP_RADII = 2.0 / 3.0
 # ``1 - exp(-forward / this)`` is about 0.63 here and about 0.92 at 1 m/s.
 CLIMB_PROGRESS_SPEED = 0.4
+# rad/s of the wheel velocity command. ``1 - exp(-mean(command²) / this²)``
+# is about 0.63 at this RMS command.
+TUMBLE_WHEEL_SPEED_STD = 10.0
 # One wheel radius. The height scan must see at least this much rise.
 CLIMB_PROGRESS_MIN_HEIGHT = _WHEEL_RADIUS_M
+# Nose-up pitch inside this angle is free. π/6 rad is 30 degrees.
+BACKWARD_PITCH_DEADZONE = math.pi / 6
 _PROGRESS_SCAN = "privileged_height_scan"
+# Wheel planform in the back_torso frame. That frame is the yaw-aligned scan,
+# so these offsets are the rays that pass under the robot. Rear axle is
+# 0.115 m behind the origin, front axle is 0.645 m ahead, and the outer wheel
+# face is 0.295 m plus the 0.05 m half-width. The body boxes sit inside this.
+_ROBOT_X_MIN = -0.115 - _WHEEL_RADIUS_M
+_ROBOT_X_MAX = 0.645 + _WHEEL_RADIUS_M
+_ROBOT_Y_HALF = 0.345
+_NEAR_ROBOT_ATTR = "_climb_near_robot_masks"
+_NEAR_PAIRS_ATTR = "_climb_near_forward_pairs"
+# Flat tumble keeps the near-robot window and adds this many cells forward.
+_FLAT_TUMBLE_FORWARD_CELLS = 3
+_FLAT_TUMBLE_RAY_ATTR = "_flat_tumble_ray_masks"
 
 # Front then rear, left then right. Positive angle is toward body −X.
 _HIP_STANCE_NAMES = ("fl_hip", "fr_hip", "bl_hip", "br_hip")
@@ -96,15 +121,17 @@ def track_body_forward(
   command_name: str,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Reward body-frame forward speed matching the commanded speed.
+  """Reward ground speed along the integrated heading matching the command.
 
-  Lateral and vertical velocity are left out. A climb or a turn moves the
-  root off the forward axis without missing this term.
+  The reference integrates the commanded yaw rate and resets to the robot's
+  yaw when a new command is sampled. A swerve off that heading drops the
+  kernel until the robot turns back. Lateral and vertical velocity are left
+  out. With no heading reference, speed along the body heading is used.
   """
-  asset: Entity = env.scene[asset_cfg.name]
   command = env.command_manager.get_command(command_name)
   assert command is not None, f"Command '{command_name}' not found."
-  error = torch.square(command[:, 0] - asset.data.root_link_lin_vel_b[:, 0])
+  along = _reference_forward_speed(env, command_name, asset_cfg)
+  error = torch.square(command[:, 0] - along)
   return torch.exp(-error / std**2)
 
 
@@ -125,6 +152,28 @@ def track_yaw_rate(
   return torch.exp(-error / std**2)
 
 
+def heading_error(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """``1 - cos`` of the wrapped error from the integrated heading.
+
+  Zero when the robot faces the reference, and 2 when it faces the opposite
+  way. The reference integrates the commanded yaw rate and resets to the
+  actual yaw when a new command is sampled. Near vertical the yaw is
+  undefined and the term is 0. A missing reference returns 0. The reward
+  weight supplies the sign.
+  """
+  heading = _scored_heading(env, command_name)
+  if heading is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  yaw = env.scene[asset_cfg.name].data.heading_w
+  penalty = 1.0 - torch.cos(wrap_to_pi(yaw - heading))
+  usable = _body_heading_usable(env, asset_cfg)
+  return torch.where(usable, penalty, torch.zeros_like(penalty))
+
+
 def combined_tracking(
   env: ManagerBasedRlEnv,
   lin_std: float,
@@ -134,9 +183,10 @@ def combined_tracking(
 ) -> torch.Tensor:
   """Bonus for matching forward speed and yaw rate together.
 
-  Product of the forward and yaw kernels. Either miss drives the return
-  toward zero, including a stopped body under a forward command with a
-  matched yaw rate. A correct standstill still returns 1.
+  Product of the forward and yaw kernels. Forward speed is ground speed
+  along the integrated heading. Either miss drives the return toward zero,
+  including a stopped body under a forward command with a matched yaw rate.
+  A correct standstill still returns 1.
   """
   forward = track_body_forward(env, lin_std, command_name, asset_cfg)
   yaw = track_yaw_rate(env, ang_std, command_name, asset_cfg)
@@ -149,7 +199,8 @@ def actual_linear_velocity(
 ) -> torch.Tensor:
   """Body-frame forward root speed in m/s.
 
-  Same component as ``track_body_forward`` compares to the twist command.
+  This is the component ``stuck`` compares to the forward command. Forward
+  tracking uses ground speed along the heading reference instead.
   """
   asset: Entity = env.scene[asset_cfg.name]
   return asset.data.root_link_lin_vel_b[:, 0]
@@ -177,7 +228,7 @@ def tumble_climb(
   """Capped raw tumble action while a forward command is stalled on a climb.
 
   Stairs, the terrace, and both speed-bump columns qualify. The return is the raw tumble
-  action, limited to ``KNEE_TUMBLE_THRESHOLD``, so the bonus grows until the
+  action, limited to the tumble threshold, so the bonus grows until the
   knees are about to spin and then stops. A negative action still counts:
   that is what walks the mean up from the dead zone. Flat ground, waves, a
   moving robot, and a command that is not forward all return 0.
@@ -186,7 +237,7 @@ def tumble_climb(
   if raw is None:
     return torch.zeros(env.num_envs, device=env.device)
   active = _climb_stall(env, command_name, command_min, stall_speed, asset_cfg)
-  capped = torch.clamp(raw, max=KNEE_TUMBLE_THRESHOLD)
+  capped = torch.clamp(raw, max=_tumble_threshold(env))
   return torch.where(active, capped, torch.zeros_like(capped))
 
 
@@ -195,28 +246,32 @@ def predictive_tumble(
   command_name: str,
   step_radii: float = PREDICTIVE_TUMBLE_STEP_RADII,
   command_min: float = PREDICTIVE_TUMBLE_COMMAND_MIN,
+  action_cap: float = PREDICTIVE_TUMBLE_ACTION_CAP,
   sensor_name: str = _PROGRESS_SCAN,
 ) -> torch.Tensor:
-  """Raw tumble action, capped at 3, while an upward step is in the scan.
+  """Capped forward tumble on an upward step.
 
-  The return rises linearly with the raw action and stops at
-  ``PREDICTIVE_TUMBLE_ACTION_CAP``. A negative action still counts, which
-  walks the mean up from the dead zone. The term is 0 unless the forward
-  command is at least ``command_min`` and some forward-adjacent ray pair
-  ahead of the torso rises by at least ``step_radii`` wheel radii. A
-  downward step does not count, and a step already behind the torso does
-  not either, so descending stairs stay at 0. A missing scan, a missing
-  command, and a controller without ``knee_tumble`` return 0.
+  With a tumble action, the return is that raw action, capped at
+  ``action_cap``, minus the knee tumble threshold. It is 0 at the threshold,
+  positive above it, and negative below it. On the 10-D controller each knee
+  velocity is signed so a forward tumble is positive, capped, and averaged.
+  That mean is 0 at zero, positive for a forward tumble, and negative for an
+  anti-tumble. Front-left and back-right need a negative joint action.
+  Growth stops at ``action_cap``. The term is 0 unless the forward command
+  is at least ``command_min`` and some forward-adjacent ray pair ahead of
+  the torso rises by at least ``step_radii`` wheel radii. A downward step
+  does not count, and a step already behind the torso does not either, so
+  descending stairs stay at 0. A missing scan, a missing command, and a
+  controller with neither ``knee_tumble`` nor ``knee_vel`` return 0.
   """
-  raw = _tumble_raw(env)
+  signal = _predictive_tumble_signal(env, action_cap)
   command = env.command_manager.get_command(command_name)
-  if raw is None or command is None:
+  if signal is None or command is None:
     return torch.zeros(env.num_envs, device=env.device)
   min_jump = float(step_radii) * _WHEEL_RADIUS_M
   rising = _scan_has_upward_step(env, sensor_name, min_jump)
   moving = command[:, 0] >= command_min
-  capped = torch.clamp(raw, max=PREDICTIVE_TUMBLE_ACTION_CAP)
-  return torch.where(rising & moving, capped, torch.zeros_like(capped))
+  return torch.where(rising & moving, signal, torch.zeros_like(signal))
 
 
 def climb_progress(
@@ -229,27 +284,36 @@ def climb_progress(
 ) -> torch.Tensor:
   """Saturating forward speed while tumbling on an obstacle.
 
-  The raw speed is ground speed along the current body heading, in m/s, and
-  ignores backward motion. Vertical speed is left out. The return is
+  The raw speed is ground speed along the integrated heading reference, in
+  m/s, and ignores backward motion. Vertical speed is left out. The return is
   ``1 - exp(-raw / speed)``, so it rises through about 0.6 at ``speed`` and
   ceilings just under 1. Faster tumbling then adds almost nothing. The
-  reward weight scales that ceiling. A yaw command rotates the heading. The
-  forward command must be positive. Near vertical the heading is dropped and
-  the term is 0. The knees must be spinning or coasting, and the column must
-  be a speed bump, stairs, the terrace, or the cube field. The height scan
-  must contain a surface at least ``min_height`` above its lowest hit, one wheel radius by
-  default. Flat, waves, rough, a short object, a missing scan, and a
-  controller without ``knee_tumble`` return 0.
+  reward weight scales that ceiling. The reference holds when yaw is
+  uncommanded, so a swerve off that heading does not count. The forward
+  command must be positive. The raw tumble action must be above the knee
+  tumble threshold installed on ``knee_tumble``, which the Simulation tab
+  writes. Coasting after the action falls through that threshold does not
+  count. The column must be a speed bump, inverse stairs, the terrace, or
+  the cube field.
+  Pyramid stairs, which the robot drives down, return 0. An upward step counts
+  only when a forward-adjacent ray pair under the robot, or one scan cell
+  outside that planform, rises by at least ``min_height``, one wheel radius
+  by default. A drop in that window returns 0, and a stair still farther
+  ahead does not count. Flat, waves, rough, a short rise, a missing scan, and
+  a controller without ``knee_tumble`` return 0.
   """
-  engaged = _tumble_engaged(env)
+  raw = _tumble_raw(env)
   on_obstacle = _obstacle_columns(env)
   command = env.command_manager.get_command(command_name)
-  if engaged is None or on_obstacle is None or command is None:
+  if raw is None or on_obstacle is None or command is None:
     return torch.zeros(env.num_envs, device=env.device)
-  tall = _scan_sees_tall_object(env, sensor_name, min_height)
-  forward = torch.clamp(_heading_forward_speed(env, asset_cfg), min=0.0)
+  spinning = raw > _tumble_threshold(env)
+  rising = _scan_has_near_upward_step(env, sensor_name, min_height)
+  forward = torch.clamp(
+    _reference_forward_speed(env, command_name, asset_cfg), min=0.0
+  )
   shaped = 1.0 - torch.exp(-forward / speed)
-  moving = engaged & on_obstacle & (command[:, 0] > 0.0) & tall
+  moving = spinning & on_obstacle & (command[:, 0] > 0.0) & rising
   return torch.where(moving, shaped, torch.zeros_like(shaped))
 
 
@@ -258,28 +322,56 @@ def flat_tumble(
   min_height: float = CLIMB_PROGRESS_MIN_HEIGHT,
   sensor_name: str = _PROGRESS_SCAN,
 ) -> torch.Tensor:
-  """Absolute tumble action when the scan sees nothing tall, and always on waves.
+  """Absolute tumble action above the spin threshold on short scans, and on waves.
 
-  Every other column uses the climb-progress tall-object test, inverted. The
-  scan must not contain a surface at least ``min_height`` above its lowest
-  hit. A missing scan counts as no tall object. The wave column ignores that
-  scan, so a crest still pays the absolute tumble action. A tall object on
-  any other column returns 0. A missing ``knee_tumble`` term returns 0. The
-  reward weight supplies the sign.
+  The threshold is the one installed on ``knee_tumble``, which the Simulation
+  tab writes. At or below it the knees are not spinning, so the term is 0.
+  Every other column looks at hits under the robot, one scan cell outside
+  that planform, and three scan cells farther forward. The scan must not
+  contain a surface at least ``min_height`` above its lowest hit there. A
+  stair beyond that window does not count. A missing scan counts as no tall
+  object. The wave column ignores that scan, so a crest still pays the
+  absolute tumble action. A tall object in the window on any other column
+  returns 0. A missing ``knee_tumble`` term returns 0. The reward weight
+  supplies the sign.
   """
   raw = _tumble_raw(env)
   if raw is None:
     return torch.zeros(env.num_envs, device=env.device)
-  tall = _scan_sees_tall_object(env, sensor_name, min_height)
-  active = _wave_columns(env) | ~tall
+  tall = _scan_sees_tall_object_for_flat_tumble(env, sensor_name, min_height)
+  spinning = raw > _tumble_threshold(env)
+  active = spinning & (_wave_columns(env) | ~tall)
   return torch.where(active, raw.abs(), torch.zeros_like(raw))
+
+
+def tumble_wheel_speed(
+  env: ManagerBasedRlEnv,
+  std: float = TUMBLE_WHEEL_SPEED_STD,
+) -> torch.Tensor:
+  """``1 - exp(-mean(command²) / std²)`` while the tumble action is spinning.
+
+  The command is the processed wheel action in rad/s: the left and right
+  velocity targets, not the measured axle rate. The mean is over those two
+  sides. The return is 0 when both commands are 0 and rises toward 1 as they
+  leave 0. It is 0 when the raw tumble action is at or below the tumble
+  threshold. A missing tumble action, including the 10-D controller, and a
+  missing wheel action return 0. The reward weight supplies the sign.
+  """
+  raw = _tumble_raw(env)
+  commanded = _wheel_command(env)
+  if raw is None or commanded is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  mean_sq = torch.mean(torch.square(commanded), dim=-1)
+  shaped = 1.0 - torch.exp(-mean_sq / std**2)
+  active = raw > _tumble_threshold(env)
+  return torch.where(active, shaped, torch.zeros_like(shaped))
 
 
 def tumble_switch(env: ManagerBasedRlEnv) -> torch.Tensor:
   """1 when the raw tumble action crosses the spin threshold.
 
   The previous and current actions sit on opposite sides of
-  ``KNEE_TUMBLE_THRESHOLD``. Staying above or below returns 0, so a noisy
+  the tumble threshold. Staying above or below returns 0, so a noisy
   action that crosses every step pays every step and a committed switch
   pays once. A controller without ``knee_tumble`` returns 0. The reward
   weight supplies the sign.
@@ -288,7 +380,8 @@ def tumble_switch(env: ManagerBasedRlEnv) -> torch.Tensor:
   if raw is None:
     return torch.zeros(env.num_envs, device=env.device)
   prev = env.action_manager.prev_action[:, _tumble_column(env)]
-  crossed = (raw > KNEE_TUMBLE_THRESHOLD) != (prev > KNEE_TUMBLE_THRESHOLD)
+  threshold = _tumble_threshold(env)
+  crossed = (raw > threshold) != (prev > threshold)
   return crossed.to(dtype=raw.dtype)
 
 
@@ -325,10 +418,10 @@ def stand_still(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
 def action_rate_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
   """Sum of squared changes in the raw action, excluding knee tumble.
 
-  The change is the policy output before per-term scale. A tumble column
-  can jump when a spin starts, and that jump is left out. With no
-  ``knee_tumble`` term, including the 10-D controller, every column counts.
-  The reward weight supplies the sign.
+  The change is the policy output before per-term scale. The tumble column
+  is left to ``tumble_action_rate_l2``. With no ``knee_tumble`` term,
+  including the 10-D controller, every column counts. The reward weight
+  supplies the sign.
   """
   squared = torch.square(env.action_manager.action - env.action_manager.prev_action)
   index = _tumble_column(env)
@@ -338,14 +431,31 @@ def action_rate_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
   return kept.sum(dim=1)
 
 
+def tumble_action_rate_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Squared change in the raw knee-tumble action.
+
+  The change is the policy output before per-term scale. A controller
+  without ``knee_tumble``, including the 10-D controller, returns 0.
+  The reward weight supplies the sign.
+  """
+  index = _tumble_column(env)
+  if index < 0:
+    return torch.zeros(env.num_envs, device=env.device)
+  change = (
+    env.action_manager.action[:, index] - env.action_manager.prev_action[:, index]
+  )
+  return torch.square(change)
+
+
 def limb_torque_l2(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
   """Mean squared motor torque, each divided by its rated torque.
 
-  Hips, knees, and wheels all count. The value is near 1 when every motor
-  sits at its continuous rating. The reward weight supplies the sign.
+  Hips, knees, and wheels all count. The 12-D scheme also counts the waist,
+  scaled by its effort limit. The value is near 1 when every motor sits at
+  its continuous rating. The reward weight supplies the sign.
   """
   rated = motor_torques(env, asset_cfg)
   return torch.mean(torch.square(rated), dim=-1)
@@ -428,9 +538,9 @@ def mechanical_power(
 ) -> torch.Tensor:
   """Positive mechanical power of the actuated joints, in watts.
 
-  Each hip, knee, and wheel contributes ``max(tau * qdot, 0)``. The
-  locked waist is not included. Negative power is regeneration and is
-  dropped, so braking does not reduce the cost.
+  Each hip, knee, wheel, and the waist contributes ``max(tau * qdot, 0)``.
+  A locked waist has no actuator force, so it adds nothing. Negative power
+  is regeneration and is dropped, so braking does not reduce the cost.
   """
   asset: Entity = env.scene[asset_cfg.name]
   tau, qdot = _actuated_effort(asset)
@@ -457,12 +567,12 @@ def cost_of_transport(
   command_name: str,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Negative cost of transport. The schedule weight is applied outside.
+  """Positive cost of transport. The weight carries the sign.
 
-  ``r = -P_mech / (m g max(||v_cmd_xy||, 0.1))``. The curriculum writes a
-  non-negative weight, so this return stays a penalty.
+  ``P_mech / (m g max(||v_cmd_xy||, 0.1))``. A negative weight penalizes
+  this magnitude, the same way the other penalty weights do.
   """
-  return -cost_of_transport_metric(env, command_name, asset_cfg)
+  return cost_of_transport_metric(env, command_name, asset_cfg)
 
 
 def wheel_slip(
@@ -528,16 +638,43 @@ def body_roll_l2(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Squared roll from upright, in rad². Level is zero."""
-  asset: Entity = env.scene[asset_cfg.name]
-  return torch.square(_torso_roll(asset.data.projected_gravity_b))
+  """Squared roll from upright, in rad². Level is zero.
+
+  Roll is taken on the named body. With no body set, the root is used.
+  """
+  gravity_b = _body_projected_gravity(env, asset_cfg)
+  return torch.square(_torso_roll(gravity_b))
+
+
+def backward_pitch(
+  env: ManagerBasedRlEnv,
+  deadzone: float = BACKWARD_PITCH_DEADZONE,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Squared nose-up pitch past ``deadzone``, in rad².
+
+  Pitch is ``atan2(-g_x, -g_z)`` on the selected body. Nose-up is positive
+  and nose-down is negative, so a forward dip returns 0. Nose-up pitch
+  inside the deadzone also returns 0. The penalty stays on only while the
+  knees are tumbling on a climb column. Flat, wave, rough, and the cube
+  field return 0. A missing tumble action, including the 10-D controller,
+  or a missing terrain grid returns 0. The reward weight supplies the sign.
+  """
+  gravity_b = _body_projected_gravity(env, asset_cfg)
+  pitch = torch.atan2(-gravity_b[:, 0], -gravity_b[:, 2])
+  excess = torch.relu(pitch - deadzone)
+  return _only_while_tumbling_on_climb(env, torch.square(excess))
 
 
 def hip_inward(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Mean squared inward hip angle, in rad². Outward and vertical are 0."""
+  """Mean squared inward hip angle, in rad². Outward and vertical are 0.
+
+  Front inward is a positive hip angle. Rear inward is a negative hip
+  angle. The reward weight supplies the sign.
+  """
   return _hip_inward(_hip_stance_angles(env, asset_cfg))
 
 
@@ -547,14 +684,14 @@ def hip_pose(
 ) -> torch.Tensor:
   """Mean squared hip angle from the T-pose, in rad².
 
-  Zero is each thigh hanging straight down. The return stays on flat, wave,
-  and rough ground while the knees spin. It is 0 only on a climb column
-  while the 11-D tumble action is above ``KNEE_TUMBLE_THRESHOLD``. The 10-D
-  controller has no tumble action and keeps the penalty. The reward weight
-  supplies the sign.
+  Zero is each thigh hanging straight down. The return is 0 while the
+  tumble action is above the spin threshold, on every terrain. A missing
+  tumble action, including the 10-D controller, keeps the penalty. The
+  Terrain tab can multiply the result by a per-column reward scale. The
+  reward weight supplies the sign.
   """
   penalty = torch.mean(torch.square(_hip_stance_angles(env, asset_cfg)), dim=-1)
-  return _zero_while_tumbling_on_climb(env, penalty)
+  return _zero_while_tumbling(env, penalty)
 
 
 def shin_level(
@@ -569,33 +706,132 @@ def shin_level(
   swapped: the shin is parallel to the ground at both 0 and π. The tilt is
   ``asin(sin(angle))``, folded into ``[-π/2, π/2]``, so both poses are 0
   and a vertical shin is the peak. A knee that cancels its hip stays at 0
-  at any hip angle. The return stays on flat, wave, and rough ground while
-  the knees spin. It is 0 only on a climb column while the 11-D tumble
-  action is above ``KNEE_TUMBLE_THRESHOLD``. The 10-D controller has no
-  tumble action and keeps the penalty. The reward weight supplies the sign.
+  at any hip angle. The return is 0 while the tumble action is above the
+  spin threshold. A missing tumble action, including the 10-D controller,
+  keeps the penalty. The Terrain tab can multiply the result by a
+  per-column reward scale. The reward weight supplies the sign.
   """
   angle = _world_shin_angles(env, asset_cfg)
   tilt = torch.asin(torch.sin(angle).clamp(-1.0, 1.0))
   penalty = torch.mean(torch.square(tilt), dim=-1)
-  return _zero_while_tumbling_on_climb(env, penalty)
+  return _zero_while_tumbling(env, penalty)
 
 
-def _zero_while_tumbling_on_climb(
+class TerrainScaledReward:
+  """Multiply one reward by the current terrain column's scale.
+
+  ``terrain_scale`` is a column-name map passed in the term params. A
+  missing map, or a missing terrain grid, leaves the reward unchanged. A
+  column absent from the map uses 0.
+  """
+
+  def __init__(self, func):
+    self.func = func
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    terrain_scale: dict[str, float] | None = None,
+    **kwargs,
+  ) -> torch.Tensor:
+    value = self.func(env, **kwargs)
+    return _multiply_terrain_scale(env, value, terrain_scale)
+
+  def reset(self, env_ids=None) -> None:
+    """Forward a reset to the wrapped term when it keeps state."""
+    reset = getattr(self.func, "reset", None)
+    if callable(reset):
+      reset(env_ids=env_ids)
+
+
+def wrap_terrain_scale(func):
+  """Wrap ``func`` once so a ``terrain_scale`` param can multiply its return."""
+  if isinstance(func, TerrainScaledReward):
+    return func
+  return TerrainScaledReward(func)
+
+
+def unwrap_terrain_scale(func):
+  """Return the reward callable inside a terrain-scale wrapper."""
+  if isinstance(func, TerrainScaledReward):
+    return func.func
+  return func
+
+
+def _multiply_terrain_scale(
+  env: ManagerBasedRlEnv,
+  value: torch.Tensor,
+  terrain_scale: dict[str, float] | None,
+) -> torch.Tensor:
+  """Scale ``value`` by the column map. A missing grid leaves it unchanged."""
+  scales = _column_terrain_scales(env, terrain_scale)
+  if scales is None:
+    return value
+  return value * scales[env.scene.terrain.terrain_types]
+
+
+def _column_terrain_scales(
+  env: ManagerBasedRlEnv,
+  terrain_scale: dict[str, float] | None,
+) -> torch.Tensor | None:
+  """One scale per sub-terrain, in generator order. None when the grid is missing."""
+  if not terrain_scale:
+    return None
+  terrain = getattr(env.scene, "terrain", None)
+  generator = getattr(getattr(terrain, "cfg", None), "terrain_generator", None)
+  if terrain is None or generator is None or not hasattr(terrain, "terrain_types"):
+    return None
+  names = tuple(generator.sub_terrains)
+  return torch.tensor(
+    [float(terrain_scale.get(name, 0.0)) for name in names],
+    device=terrain.terrain_types.device,
+    dtype=torch.float32,
+  )
+
+
+def _zero_while_tumbling(
   env: ManagerBasedRlEnv,
   penalty: torch.Tensor,
 ) -> torch.Tensor:
-  """Zero the penalty only while tumbling on a climb column.
+  """Zero the penalty while the tumble action is above the spin threshold.
 
-  Flat, wave, rough, and the cube field keep the penalty during a spin.
-  A missing tumble action or a missing terrain grid also keeps it.
+  A missing tumble action, including the 10-D controller, keeps it.
+  """
+  raw = _tumble_raw(env)
+  if raw is None:
+    return penalty
+  spinning = raw > _tumble_threshold(env)
+  return torch.where(spinning, torch.zeros_like(penalty), penalty)
+
+
+def _only_while_tumbling_on_climb(
+  env: ManagerBasedRlEnv,
+  penalty: torch.Tensor,
+) -> torch.Tensor:
+  """Keep the penalty only while tumbling on a climb column.
+
+  Flat, wave, rough, and the cube field return 0. A missing tumble action
+  or a missing terrain grid also returns 0.
+  """
+  active = _tumbling_on_climb_mask(env)
+  if active is None:
+    return torch.zeros_like(penalty)
+  return torch.where(active, penalty, torch.zeros_like(penalty))
+
+
+def _tumbling_on_climb_mask(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+  """True while tumbling on a climb column.
+
+  None when the tumble action or the terrain grid is missing, so callers
+  can keep their own fallback.
   """
   raw = _tumble_raw(env)
   flags = _climb_type_flags(env)
   if raw is None or flags is None:
-    return penalty
+    return None
   on_climb = flags[env.scene.terrain.terrain_types]
-  spinning = raw > KNEE_TUMBLE_THRESHOLD
-  return torch.where(spinning & on_climb, torch.zeros_like(penalty), penalty)
+  spinning = raw > _tumble_threshold(env)
+  return spinning & on_climb
 
 
 def _peak_torso_contact_force(sensor: ContactSensor) -> torch.Tensor:
@@ -719,7 +955,7 @@ def _hip_inward(angles: torch.Tensor) -> torch.Tensor:
 
 
 def _actuated_effort(asset: Entity) -> tuple[torch.Tensor, torch.Tensor]:
-  """Joint-space actuator force and velocity for hips, knees, and wheels."""
+  """Joint-space actuator force and velocity for hips, knees, wheels, and the waist."""
   joint_ids = _cached_joint_ids(asset, _ACTUATED_JOINT_PATTERNS, "_actuated_joint_ids")
   return (
     asset.data.qfrc_actuator[:, joint_ids],
@@ -762,6 +998,20 @@ def _robot_mass(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
   return masses.sum(dim=-1)
 
 
+def _wheel_command(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+  """Processed wheel velocity targets in rad/s, or None when ``wheel_vel`` is absent."""
+  manager = getattr(env, "action_manager", None)
+  terms = getattr(manager, "active_terms", ())
+  if manager is None or _WHEEL_ACTION not in terms:
+    return None
+  commanded = getattr(manager.get_term(_WHEEL_ACTION), "_processed_actions", None)
+  if not isinstance(commanded, torch.Tensor) or commanded.ndim != 2:
+    return None
+  if commanded.shape[0] != env.num_envs or commanded.shape[1] == 0:
+    return None
+  return commanded
+
+
 def _wheel_tangential_slip(asset: Entity) -> torch.Tensor:
   """``|omega * R - v_body_x|`` for each axle.
 
@@ -795,12 +1045,92 @@ def _wheel_contact_mask(
   return None
 
 
+def _tumble_threshold(env: ManagerBasedRlEnv) -> float:
+  """Spin threshold on the installed tumble term.
+
+  A missing term, including the 10-D controller, returns the code default.
+  Rewards that already returned 0 for a missing term never read this.
+  """
+  manager = getattr(env, "action_manager", None)
+  terms = getattr(manager, "active_terms", ())
+  if manager is None or _TUMBLE_ACTION not in terms:
+    return KNEE_TUMBLE_THRESHOLD
+  return float(manager.get_term(_TUMBLE_ACTION).cfg.threshold)
+
+
 def _tumble_raw(env: ManagerBasedRlEnv) -> torch.Tensor | None:
   """The knee-tumble scalar from the raw policy output, or None when absent."""
   index = _tumble_column(env)
   if index < 0:
     return None
   return env.action_manager.action[:, index]
+
+
+def _predictive_tumble_signal(
+  env: ManagerBasedRlEnv,
+  action_cap: float,
+) -> torch.Tensor | None:
+  """Capped forward tumble, or None when neither action exists.
+
+  The tumble column is capped and then shifted down by the spin threshold.
+  Knee velocity is not shifted: each raw action is multiplied by its
+  joint-axis sign, capped, and averaged. A positive world spin is
+  ``axis_sign * joint_rate``, so front-left and back-right count a negative
+  action as forward. The mean is 0 at zero, positive for a forward tumble,
+  and negative for an anti-tumble.
+  """
+  raw = _tumble_raw(env)
+  cap = float(action_cap)
+  if raw is not None:
+    return torch.clamp(raw, max=cap) - _tumble_threshold(env)
+  knees = _knee_vel_raw(env)
+  if knees is None:
+    return None
+  signed = knees * _knee_vel_axis_signs(env)
+  return torch.clamp(signed, max=cap).mean(dim=-1)
+
+
+def _knee_vel_raw(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+  """Raw ``knee_vel`` columns, or None when that term is absent."""
+  span = _knee_vel_span(env)
+  if span is None:
+    return None
+  start, width = span
+  return env.action_manager.action[:, start : start + width]
+
+
+def _knee_vel_span(env: ManagerBasedRlEnv) -> tuple[int, int] | None:
+  """Start and width of ``knee_vel`` in the flat action, cached on the env."""
+  cached = getattr(env, _KNEE_VEL_SPAN_ATTR, None)
+  if cached is None:
+    cached = _find_knee_vel_span(env)
+    setattr(env, _KNEE_VEL_SPAN_ATTR, cached if cached is not None else ())
+  if not cached:
+    return None
+  return cached
+
+
+def _find_knee_vel_span(env: ManagerBasedRlEnv) -> tuple[int, int] | None:
+  """Start and width of ``knee_vel``, or None when the term is absent."""
+  manager = env.action_manager
+  cursor = 0
+  for name in manager.active_terms:
+    term = manager.get_term(name)
+    if name == _KNEE_VEL_ACTION:
+      return cursor, term.action_dim
+    cursor += term.action_dim
+  return None
+
+
+def _knee_vel_axis_signs(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Joint-axis Y sign for each ``knee_vel`` column, in that term's order."""
+  signs = getattr(env, _KNEE_VEL_SIGNS_ATTR, None)
+  if isinstance(signs, torch.Tensor):
+    return signs
+  names = env.action_manager.get_term(_KNEE_VEL_ACTION).target_names
+  signs = knee_axis_signs(names, env.device)
+  setattr(env, _KNEE_VEL_SIGNS_ATTR, signs)
+  return signs
 
 
 def _tumble_column(env: ManagerBasedRlEnv) -> int:
@@ -846,31 +1176,98 @@ def _climb_type_flags(env: ManagerBasedRlEnv) -> torch.Tensor | None:
   return _named_column_flags(env, _CLIMB_COLUMNS, _CLIMB_TYPES_ATTR)
 
 
-def _tumble_engaged(env: ManagerBasedRlEnv) -> torch.Tensor | None:
-  """True while knees are spinning or coasting. None without ``knee_tumble``."""
-  manager = getattr(env, "action_manager", None)
-  if manager is None or _TUMBLE_ACTION not in manager.active_terms:
-    return None
-  term = manager.get_term(_TUMBLE_ACTION)
-  if not isinstance(term, KneeTumbleAction):
-    return None
-  engaged = term._engaged
-  if engaged.shape[0] != env.num_envs:
-    return None
-  return engaged
-
-
-def _scan_sees_tall_object(
+def _scan_sees_tall_object_for_flat_tumble(
   env: ManagerBasedRlEnv,
   sensor_name: str,
   min_height: float,
 ) -> torch.Tensor:
-  """True when the scan's highest hit rises ``min_height`` above its lowest.
+  """True when the flat-tumble window contains a tall hit.
 
-  Misses are ignored. A miss reports the ray origin, which sits on the torso
-  and would look like a tall object. A missing sensor or an empty scan is false.
+  The window is the climb-progress planform plus three scan cells forward.
+  A missing scan, or a scan that is not a grid, is false.
   """
-  measured = _scan_height_span(env, sensor_name)
+  mask = _flat_tumble_ray_mask(env, sensor_name)
+  if mask is None:
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+  return _span_is_tall(env, sensor_name, min_height, mask)
+
+
+def _flat_tumble_ray_mask(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> torch.Tensor | None:
+  """Near-robot rays plus three cells farther forward. Cached per sensor."""
+  cache = getattr(env, _FLAT_TUMBLE_RAY_ATTR, None)
+  if not isinstance(cache, dict):
+    cache = {}
+    setattr(env, _FLAT_TUMBLE_RAY_ATTR, cache)
+  if sensor_name not in cache:
+    cache[sensor_name] = _robot_ray_mask(
+      env, sensor_name, forward_cells=_FLAT_TUMBLE_FORWARD_CELLS
+    )
+  return cache[sensor_name]
+
+
+def _scan_has_near_upward_step(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  min_height: float,
+) -> torch.Tensor:
+  """True when a near-robot forward pair rises by at least ``min_height``.
+
+  The pair is the same forward-adjacent test as predictive tumble, limited
+  to rays under the robot or one cell outside that planform. A drop returns
+  false. A missing scan, or a scan that is not a grid, is false.
+  """
+  measured = _scan_hits(env, sensor_name)
+  pairs = _near_forward_pairs(env, sensor_name)
+  if measured is None or pairs is None:
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+  height, valid = measured
+  rise = _max_upward_step(height, valid, pairs)
+  if min_height <= 0.0:
+    return rise > 0.0
+  return rise >= min_height
+
+
+def _near_forward_pairs(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> torch.Tensor | None:
+  """Forward pairs with both rays in the near-robot window. Cached per sensor."""
+  cache = getattr(env, _NEAR_PAIRS_ATTR, None)
+  if not isinstance(cache, dict):
+    cache = {}
+    setattr(env, _NEAR_PAIRS_ATTR, cache)
+  if sensor_name not in cache:
+    cache[sensor_name] = _pairs_inside_mask(
+      _cached_forward_pairs(env, sensor_name),
+      _near_robot_ray_mask(env, sensor_name),
+    )
+  return cache[sensor_name]
+
+
+def _pairs_inside_mask(
+  pairs: torch.Tensor | None,
+  mask: torch.Tensor | None,
+) -> torch.Tensor | None:
+  """Keep pairs whose rear and front rays are both inside ``mask``."""
+  if pairs is None or mask is None:
+    return None
+  inside = mask[pairs[:, 0]] & mask[pairs[:, 1]]
+  if not bool(inside.any()):
+    return None
+  return pairs[inside]
+
+
+def _span_is_tall(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  min_height: float,
+  ray_mask: torch.Tensor | None,
+) -> torch.Tensor:
+  """True when the kept hits span at least ``min_height``."""
+  measured = _scan_height_span(env, sensor_name, ray_mask)
   if measured is None:
     return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
   span, hit = measured
@@ -880,11 +1277,13 @@ def _scan_sees_tall_object(
 def _scan_height_span(
   env: ManagerBasedRlEnv,
   sensor_name: str,
+  ray_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-  """Vertical span of valid hits, and whether the scan hit anything.
+  """Vertical span of valid hits, and whether any kept ray hit.
 
   None when the sensor is missing. Misses are dropped: a miss reports the
-  ray origin on the torso and would look like a tall object.
+  ray origin on the torso and would look like a tall object. ``ray_mask``
+  drops every other ray before the span is measured.
   """
   if sensor_name not in env.scene.sensors:
     return None
@@ -894,12 +1293,62 @@ def _scan_height_span(
   if distances is None or hit_pos is None or distances.numel() == 0:
     return None
   valid = distances.reshape(env.num_envs, -1) >= 0
+  if ray_mask is not None:
+    valid = valid & ray_mask
   height = hit_pos[..., 2].reshape(env.num_envs, -1)
   lowest = torch.where(valid, height, torch.full_like(height, float("inf"))).amin(-1)
   highest = torch.where(valid, height, torch.full_like(height, float("-inf"))).amax(-1)
   span = highest - lowest
   hit = valid.any(-1) & torch.isfinite(span)
   return span, hit
+
+
+def _near_robot_ray_mask(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> torch.Tensor | None:
+  """Rays under the robot planform, plus one grid cell outside it.
+
+  None when the sensor is missing or is not a grid. Cached per sensor.
+  """
+  cache = getattr(env, _NEAR_ROBOT_ATTR, None)
+  if not isinstance(cache, dict):
+    cache = {}
+    setattr(env, _NEAR_ROBOT_ATTR, cache)
+  if sensor_name not in cache:
+    cache[sensor_name] = _robot_ray_mask(env, sensor_name)
+  return cache[sensor_name]
+
+
+def _robot_ray_mask(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  forward_cells: int = 0,
+) -> torch.Tensor | None:
+  """Bool over rays inside the planform expanded by one resolution.
+
+  ``forward_cells`` adds that many extra resolutions past the forward edge.
+  """
+  if sensor_name not in env.scene.sensors:
+    return None
+  sensor = env.scene[sensor_name]
+  pattern = getattr(sensor.cfg, "pattern", None)
+  if not isinstance(pattern, GridPatternCfg) or pattern.resolution <= 0.0:
+    return None
+  offsets, _directions = pattern.generate_rays(None, str(env.device))
+  if sensor.num_rays != offsets.shape[0]:
+    return None
+  margin = float(pattern.resolution)
+  x = offsets[:, 0]
+  y = offsets[:, 1]
+  near = (
+    (x >= _ROBOT_X_MIN - margin)
+    & (x <= _ROBOT_X_MAX + margin * (1 + forward_cells))
+    & (y.abs() <= _ROBOT_Y_HALF + margin)
+  )
+  if not bool(near.any()):
+    return None
+  return near
 
 
 def _scan_has_upward_step(
@@ -1057,11 +1506,68 @@ def _wave_columns(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 def _obstacle_columns(env: ManagerBasedRlEnv) -> torch.Tensor | None:
-  """True on a bump, stair, or cube column. None when the grid is missing."""
+  """True on a bump, inverse-stair, terrace, or cube column.
+
+  Pyramid stairs are a descent and stay false. None when the grid is missing.
+  """
   flags = _named_column_flags(env, _PROGRESS_COLUMNS, _PROGRESS_TYPES_ATTR)
   if flags is None:
     return None
   return flags[env.scene.terrain.terrain_types]
+
+
+def _scored_heading(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+) -> torch.Tensor | None:
+  """Heading the robot should have reached by the end of this step.
+
+  The stored reference is the value at the start of the step. The command
+  update after the reward stores this same advance, except when a new
+  command was sampled, which snaps the reference instead.
+  """
+  term = env.command_manager.get_term(command_name)
+  ref = getattr(term, "heading_ref", None)
+  command = getattr(term, "vel_command_b", None)
+  if ref is None or command is None:
+    return None
+  return ref + command[:, 2] * env.step_dt
+
+
+def _reference_forward_speed(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Ground speed along the integrated heading, in m/s.
+
+  Falls back to the body heading when the command has no reference.
+  """
+  heading = _scored_heading(env, command_name)
+  if heading is None:
+    return _heading_forward_speed(env, asset_cfg)
+  velocity = env.scene[asset_cfg.name].data.root_link_lin_vel_w[:, :2]
+  return torch.cos(heading) * velocity[:, 0] + torch.sin(heading) * velocity[:, 1]
+
+
+def _body_heading_usable(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """True when body +X is far enough from vertical to define yaw."""
+  flat = _body_forward_flat(env, asset_cfg)
+  return torch.linalg.vector_norm(flat, dim=-1) >= _HEADING_FLAT_MIN
+
+
+def _body_forward_flat(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Body +X projected onto the ground. Shape ``(num_envs, 2)``."""
+  asset: Entity = env.scene[asset_cfg.name]
+  quat = asset.data.root_link_quat_w
+  body_x = _body_forward_row(quat).expand(quat.shape[0], 3)
+  return quat_apply(quat, body_x.contiguous())[:, :2]
 
 
 def _heading_forward_speed(
@@ -1070,17 +1576,14 @@ def _heading_forward_speed(
 ) -> torch.Tensor:
   """Horizontal speed along the current body forward axis, in m/s.
 
-  Yaw-rate commands rotate this axis. The axis is projected onto the ground
-  so a pitched climb still counts as forward. Near vertical the projection
-  flips, and those steps contribute 0.
+  Used when the command has no heading reference. The axis is projected onto
+  the ground so a pitched climb still counts as forward. Near vertical the
+  projection flips, and those steps contribute 0.
   """
-  asset: Entity = env.scene[asset_cfg.name]
-  quat = asset.data.root_link_quat_w
-  body_x = _body_forward_row(quat).expand(quat.shape[0], 3)
-  flat = quat_apply(quat, body_x.contiguous())[:, :2]
+  flat = _body_forward_flat(env, asset_cfg)
   length = torch.linalg.vector_norm(flat, dim=-1, keepdim=True)
   direction = flat / length.clamp(min=1e-6)
-  velocity = asset.data.root_link_lin_vel_w[:, :2]
+  velocity = env.scene[asset_cfg.name].data.root_link_lin_vel_w[:, :2]
   along = (direction * velocity).sum(dim=-1)
   usable = length.squeeze(-1) >= _HEADING_FLAT_MIN
   return torch.where(usable, along, torch.zeros_like(along))

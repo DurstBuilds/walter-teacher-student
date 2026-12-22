@@ -10,13 +10,21 @@ import inspect
 
 from datetime import datetime
 
+from walter_rl.assets.walter_fs.waist import WAIST_EFFORT_LIMIT, is_waist_actuator
 from walter_rl.assets.walter_fs.walter_constants import (
+  HIP_COMMAND_CLIP_BOTH,
+  HIP_COMMAND_CLIP_FRONT,
+  HIP_COMMAND_CLIP_REAR,
   KNEE_POSE_STIFFNESS,
   KNEE_VELOCITY_GAIN,
+  WAIST_ACTION_SCALE,
+  WALTER_FS_ARTICULATION,
 )
 from walter_rl.panel.overlay import (
   OverlayError,
+  apply_debug_terrain,
   apply_env,
+  apply_playback_commands,
   apply_playback_terrain,
   apply_policy_shape,
   apply_privileged_scan,
@@ -31,17 +39,37 @@ from walter_rl.panel.overlay import (
   overlay_for_checkpoint,
   parse_overlay,
 )
-from walter_rl.tasks.velocity.config.walter_fs.action_spaces import install_action_space
+from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
+  expand_action_std,
+  install_action_space,
+)
+from walter_rl.rl.action_noise import (
+  INIT_STD_HIP,
+  INIT_STD_KNEE,
+  INIT_STD_TUMBLE,
+  INIT_STD_WAIST,
+  INIT_STD_WHEEL,
+  STD_FLOOR_HIP,
+  STD_FLOOR_KNEE,
+  STD_FLOOR_TUMBLE,
+  STD_FLOOR_WAIST,
+  STD_FLOOR_WHEEL,
+  PerActionGaussianDistribution,
+)
 from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
-  _FRONT_FACE_X,
-  _TEACHER_SCAN_LOOKAHEAD_M,
+  _TEACHER_SCAN_OFFSET,
+  _ANGULAR_VELOCITY_COMMAND_CEILING_RAD_S,
+  _TRAIN_ANG_VEL_Z,
   _TRAIN_LIN_VEL_X,
   _VELOCITY_COMMAND_CEILING_M_S,
-  _WAIST_FROM_ROOT_X,
   TEACHER_FORWARD_TRACK_WEIGHT,
   TEACHER_YAW_TRACK_WEIGHT,
   walter_fs_privileged_teacher_env_cfg,
+)
+from walter_rl.tasks.velocity.mdp.knee_actions import (
+  EqualKneeTumbleActionCfg,
+  KneeTumbleActionCfg,
 )
 from walter_rl.tasks.velocity.mdp.teacher_schedule import cot_weight, schedule_phase
 
@@ -53,15 +81,27 @@ def main() -> None:
   _edit_changes_only_its_fields()
   _bad_names_rejected()
   _saved_layout_restores_joint_position()
+  _old_overlay_omits_heading()
   _randomization_switch_removes_draws()
   _knee_velocity_space()
+  _equal_tumble_space()
+  _waist_space()
   _legacy_layout_is_sin_tumble()
   _privileged_actor_input()
   _unknown_action_space_rejected()
   _velocity_ceiling_reaches_the_command()
+  _angular_velocity_ceiling_reaches_the_command()
+  _reward_scales_reach_the_rewards()
+  _old_t_pose_scale_migrates()
+  _action_std_matches_the_scheme()
+  _tumble_threshold_and_std_floors()
+  _std_floor_clamps_on_update()
   _playback_uses_the_armed_terrain()
+  _playback_uses_the_armed_commands()
+  _stair_height_reaches_training_playback_and_debug()
   _terrace_reaches_training_and_playback()
   _cube_width_reaches_the_grid()
+  _wave_scale_reaches_the_grid()
   print("panel config passed")
 
 
@@ -88,13 +128,28 @@ def _defaults_match_code() -> None:
   _params_match_signatures(cfg)
   agent = privileged_teacher_ppo_runner_cfg(max_iterations=1)
   rate = agent["algorithm"]["learning_rate"]
+  init_std = list(agent["actor"]["distribution_cfg"]["init_std"])
+  std_min = list(agent["actor"]["distribution_cfg"]["std_min"])
+  expected_init, expected_floor = _std_pair("sin_tumble")
+  if init_std != expected_init or std_min != expected_floor:
+    raise SystemExit(f"Built-in action std is {init_std} / {std_min}.")
+  if len(init_std) != 11 or init_std[8] != INIT_STD_TUMBLE or std_min[8] != STD_FLOOR_TUMBLE:
+    raise SystemExit("Built-in action std is not the 11-D tumble vector.")
   apply_ppo(agent, overlay)
   if agent["algorithm"]["learning_rate"] != rate:
     raise SystemExit("Default overlay changed the learning rate.")
+  distribution = agent["actor"]["distribution_cfg"]
+  if distribution["init_std"] != init_std or distribution["std_min"] != std_min:
+    raise SystemExit(
+      "Default overlay changed init_std or std_min: "
+      f"{distribution['init_std']} / {distribution['std_min']}."
+    )
   if layout_fingerprint(overlay) != layout_fingerprint(default_overlay()):
     raise SystemExit("Layout fingerprint is not stable.")
   if layout_fingerprint(overlay).get("action_space") != "sin_tumble":
     raise SystemExit("Default layout is not the 11-D action space.")
+  if "waist_pos" in cfg.observations["proprio"].terms:
+    raise SystemExit("Default overlay added a waist observation.")
 
 
 def _scan_edit_reaches_the_sensor() -> None:
@@ -123,7 +178,7 @@ def _expect_scan(
   resolution: float = 0.1,
   drawn: bool,
 ) -> None:
-  """The privileged grid matches these numbers and the fixed front edge."""
+  """The privileged grid matches these numbers and stays centered on the front body."""
   scan = _scan(cfg)
   pattern = scan.pattern
   if tuple(pattern.size) != (length, width) or pattern.resolution != resolution:
@@ -131,10 +186,10 @@ def _expect_scan(
       f"Height scan is {pattern.size} at {pattern.resolution}, "
       f"expected {(length, width)} at {resolution}."
     )
-  front = _WAIST_FROM_ROOT_X + _FRONT_FACE_X + _TEACHER_SCAN_LOOKAHEAD_M
-  edge = pattern.offset[0] + pattern.size[0] / 2.0
-  if abs(edge - front) > 1e-9 or pattern.offset[1] != 0.0:
-    raise SystemExit(f"Height scan front edge is {edge}, expected {front}.")
+  if pattern.offset != _TEACHER_SCAN_OFFSET:
+    raise SystemExit(
+      f"Height scan center is {pattern.offset}, expected {_TEACHER_SCAN_OFFSET}."
+    )
   if bool(scan.debug_vis) != drawn or bool(scan.debug_vis_enabled) != drawn:
     raise SystemExit(f"Height scan drawing is {scan.debug_vis}, expected {drawn}.")
 
@@ -218,6 +273,31 @@ def _randomization_switch_removes_draws() -> None:
       raise SystemExit("Randomization off left a command delay.")
 
 
+def _old_overlay_omits_heading() -> None:
+  """A checkpoint saved before heading sincos keeps that observation off."""
+  import json
+
+  trained = default_overlay()
+  trained["observations"]["terms"]["heading_sincos"]["enabled"] = False
+  fingerprint = layout_fingerprint(trained)
+  if any(item["id"] == "heading_sincos" for item in fingerprint["terms"]):
+    raise SystemExit("A disabled heading term was stored in the layout.")
+  saved = default_overlay()
+  saved["observations"]["terms"].pop("heading_sincos")
+  path = _write_layout(fingerprint)
+  (path.parent / "overlay.json").write_text(json.dumps(saved))
+  restored = overlay_for_checkpoint(path)
+  if restored is None or restored["observations"]["terms"]["heading_sincos"]["enabled"]:
+    raise SystemExit("An older checkpoint gained the heading observation.")
+  cfg = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_policy_shape(cfg, restored)
+  if "heading_sincos" in cfg.observations["proprio"].terms:
+    raise SystemExit("Playback installed heading on an older checkpoint.")
+  fresh = walter_fs_privileged_teacher_env_cfg(play=False)
+  if tuple(fresh.observations["proprio"].terms)[:2] != ("command", "heading_sincos"):
+    raise SystemExit(f"Heading observation is {tuple(fresh.observations['proprio'].terms)[:3]}.")
+
+
 def _saved_layout_restores_joint_position() -> None:
   """A run that turned joint position on must reload that term."""
   overlay = default_overlay()
@@ -246,6 +326,7 @@ def _knee_velocity_space() -> None:
   apply_env(cfg, overlay)
   if tuple(cfg.actions) != ("hip_pos", "knee_vel", "wheel_vel"):
     raise SystemExit(f"knee_velocity actions are {tuple(cfg.actions)}.")
+  _expect_hip_clip(cfg, both_directions=False)
   if "knee_tumble" in cfg.actions or "knee_pos" in cfg.actions:
     raise SystemExit("knee_velocity kept a sin-pose or tumble term.")
   stiffness, damping = _knee_servo(cfg)
@@ -270,6 +351,272 @@ def _knee_velocity_space() -> None:
     raise SystemExit("A second install changed the knee-velocity terms.")
   if _knee_servo(cfg)[0] != 0.0:
     raise SystemExit("A second install restored knee stiffness.")
+
+
+def _equal_tumble_space() -> None:
+  """11-D+ keeps the 11-wide vector and swaps only the tumble control law."""
+  overlay = default_overlay()
+  overlay["simulation"]["action_space"] = "sin_tumble_plus"
+  overlay["simulation"]["knee_action_scale"] = 7.0
+  overlay["simulation"]["knee_position_gain"] = 90.0
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  forward = cfg.rewards["track_linear_velocity"].weight
+  apply_env(cfg, overlay)
+  expected = ("hip_pos", "knee_pos", "knee_tumble", "wheel_vel")
+  if tuple(cfg.actions) != expected:
+    raise SystemExit(f"11-D+ actions are {tuple(cfg.actions)}.")
+  if not isinstance(cfg.actions["knee_tumble"], EqualKneeTumbleActionCfg):
+    raise SystemExit("11-D+ did not install the shared-angle tumble.")
+  _expect_hip_clip(cfg, both_directions=True)
+  if float(cfg.actions["knee_tumble"].scale) != 7.0:
+    raise SystemExit("Knee scale was not written onto the shared-angle tumble.")
+  if _knee_servo(cfg)[0] != 90.0:
+    raise SystemExit("11-D+ did not keep the knee position gain.")
+  if cfg.rewards["track_linear_velocity"].weight != forward:
+    raise SystemExit("11-D+ moved a reward weight.")
+  agent = privileged_teacher_ppo_runner_cfg(max_iterations=1)
+  apply_ppo(agent, overlay)
+  init_std, std_min = _std_pair("sin_tumble_plus")
+  distribution = agent["actor"]["distribution_cfg"]
+  if distribution["init_std"] != init_std or distribution["std_min"] != std_min:
+    raise SystemExit(f"11-D+ action std is {distribution['init_std']}.")
+  if len(init_std) != 11 or init_std != _std_pair("sin_tumble")[0]:
+    raise SystemExit("11-D+ std vector does not match the 11-D controller.")
+  install_action_space(cfg, "sin_tumble_plus")
+  if not isinstance(cfg.actions["knee_tumble"], EqualKneeTumbleActionCfg):
+    raise SystemExit("A second 11-D+ install dropped the shared-angle tumble.")
+  if _knee_servo(cfg)[0] != KNEE_POSE_STIFFNESS:
+    raise SystemExit("A second install without the overlay changed knee stiffness.")
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_policy_shape(play, overlay)
+  if not isinstance(play.actions["knee_tumble"], EqualKneeTumbleActionCfg):
+    raise SystemExit("Playback did not install the shared-angle tumble.")
+  _expect_hip_clip(play, both_directions=True)
+  if _knee_servo(play)[0] != 90.0 or float(play.actions["knee_tumble"].scale) != 7.0:
+    raise SystemExit("Playback did not keep the 11-D+ knee gain and scale.")
+  install_action_space(cfg, "sin_tumble")
+  if not isinstance(cfg.actions["knee_tumble"], KneeTumbleActionCfg):
+    raise SystemExit("Returning to 11-D kept the shared-angle tumble.")
+  if type(cfg.actions["knee_tumble"]) is not KneeTumbleActionCfg:
+    raise SystemExit("Returning to 11-D left a tumble subclass in place.")
+  _expect_hip_clip(cfg, both_directions=False)
+
+
+def _waist_space() -> None:
+  """12-D frees the waist, maps ±1 to ±π/4, and a later 11-D install locks it again."""
+  overlay = default_overlay()
+  overlay["simulation"]["action_space"] = "waist"
+  overlay["simulation"]["waist_stiffness"] = 321.0
+  overlay["simulation"]["waist_damping"] = 17.0
+  overlay["hyperparams"]["init_std_waist"] = 0.22
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  forward = cfg.rewards["track_linear_velocity"].weight
+  apply_env(cfg, overlay)
+  expected = ("hip_pos", "knee_pos", "knee_tumble", "waist_pos", "wheel_vel")
+  if tuple(cfg.actions) != expected:
+    raise SystemExit(f"waist actions are {tuple(cfg.actions)}.")
+  if type(cfg.actions["knee_tumble"]) is not EqualKneeTumbleActionCfg:
+    raise SystemExit("The waist scheme is not using the shared-angle tumble.")
+  _expect_hip_clip(cfg, both_directions=False)
+  if abs(float(cfg.actions["waist_pos"].scale) - WAIST_ACTION_SCALE) > 1e-9:
+    raise SystemExit("Waist scale is not π/4.")
+  if cfg.actions["waist_pos"].clip != {"waist": (-WAIST_ACTION_SCALE, WAIST_ACTION_SCALE)}:
+    raise SystemExit(f"Waist clip is {cfg.actions['waist_pos'].clip}.")
+  if _knee_servo(cfg)[0] != KNEE_POSE_STIFFNESS:
+    raise SystemExit("The waist scheme changed knee stiffness.")
+  if cfg.rewards["track_linear_velocity"].weight != forward:
+    raise SystemExit("The waist scheme moved a reward weight.")
+  stiffness, damping = _waist_servo(cfg)
+  if stiffness != 321.0 or damping != 17.0:
+    raise SystemExit(f"Waist servo is {stiffness}, {damping}.")
+  if _waist_actuator_count(cfg) != 1:
+    raise SystemExit("The waist scheme did not install one waist servo.")
+  _expect_commanded_spec(cfg)
+  terms = tuple(cfg.observations["proprio"].terms)
+  action_at = terms.index("actions")
+  if terms[action_at - 2:action_at] != ("waist_pos", "waist_vel"):
+    raise SystemExit(f"Waist observations are {terms}.")
+  _expect_attitude_body(cfg, "front_torso")
+  install_action_space(cfg, "waist")
+  if _waist_actuator_count(cfg) != 1 or tuple(cfg.actions) != expected:
+    raise SystemExit("A second waist install changed the plant.")
+  agent = privileged_teacher_ppo_runner_cfg(max_iterations=1)
+  apply_ppo(agent, overlay)
+  init_std = agent["actor"]["distribution_cfg"]["init_std"]
+  std_min = agent["actor"]["distribution_cfg"]["std_min"]
+  if len(init_std) != 12 or init_std[9] != 0.22 or init_std[10] != INIT_STD_WHEEL:
+    raise SystemExit(f"waist action std is {init_std}.")
+  if std_min[8] != STD_FLOOR_TUMBLE or std_min[9] != STD_FLOOR_WAIST:
+    raise SystemExit(f"waist action floor is {std_min}.")
+  if INIT_STD_WAIST == 0.22:
+    raise SystemExit("The waist std check used the code default instead of the overlay.")
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_policy_shape(play, overlay)
+  if tuple(play.actions) != expected or _waist_servo(play) != (321.0, 17.0):
+    raise SystemExit("Playback did not install the checkpoint's waist scheme.")
+  _expect_attitude_body(play, "front_torso")
+  install_action_space(cfg, "sin_tumble")
+  if tuple(cfg.actions) != ("hip_pos", "knee_pos", "knee_tumble", "wheel_vel"):
+    raise SystemExit(f"Returning to 11-D left {tuple(cfg.actions)}.")
+  if _waist_actuator_count(cfg) != 0:
+    raise SystemExit("Returning to 11-D kept the waist servo.")
+  if "waist_pos" in cfg.observations["proprio"].terms or "waist_vel" in cfg.observations["proprio"].terms:
+    raise SystemExit("Returning to 11-D kept the waist observations.")
+  _expect_attitude_body(cfg, None)
+  _expect_locked_spec(cfg)
+
+
+def _waist_servo(cfg) -> tuple[float, float]:
+  """Stiffness and damping of the installed waist position servo."""
+  for actuator in cfg.scene.entities["robot"].articulation.actuators:
+    if is_waist_actuator(actuator):
+      return float(actuator.stiffness), float(actuator.damping)
+  raise SystemExit("No waist servo is installed.")
+
+
+def _waist_actuator_count(cfg) -> int:
+  """How many actuators target the waist hinge."""
+  actuators = cfg.scene.entities["robot"].articulation.actuators
+  return sum(1 for actuator in actuators if is_waist_actuator(actuator))
+
+
+def _expect_commanded_spec(cfg) -> None:
+  """The 12-D spec has no equality and a hard stop outside ±π/4."""
+  spec = cfg.scene.entities["robot"].spec_fn()
+  if any(equality.name == "waist_fixed" for equality in spec.equalities):
+    raise SystemExit("The waist scheme kept the lock equality.")
+  joint = next(joint for joint in spec.joints if joint.name == "waist")
+  half = WAIST_ACTION_SCALE / WALTER_FS_ARTICULATION.soft_joint_pos_limit_factor
+  if abs(float(joint.range[1]) - half) > 1e-6 or abs(float(joint.range[0]) + half) > 1e-6:
+    raise SystemExit(f"Waist range is {joint.range}.")
+  if float(joint.stiffness[0]) != 0.0:
+    raise SystemExit("The commanded waist kept its passive spring.")
+  if WAIST_EFFORT_LIMIT <= 0.0:
+    raise SystemExit("Waist effort limit is not positive.")
+
+
+def _expect_attitude_body(cfg, front: str | None) -> None:
+  """12-D reads gravity and roll on the front torso. Locked schemes use the rear."""
+  gravity = cfg.observations["proprio"].terms["projected_gravity"].params["asset_cfg"]
+  upright = cfg.rewards["upright"].params["asset_cfg"]
+  roll = cfg.rewards["body_roll_l2"].params["asset_cfg"]
+  metric = cfg.metrics["body_roll_l2"].params["asset_cfg"]
+  if front is None:
+    if gravity.body_names is not None or roll.body_names is not None or metric.body_names is not None:
+      raise SystemExit("A locked scheme left attitude on a named torso.")
+    if upright.body_names != ("back_torso",):
+      raise SystemExit(f"Locked upright body is {upright.body_names}.")
+    return
+  expected = (front,)
+  if gravity.body_names != expected or upright.body_names != expected:
+    raise SystemExit(f"12-D gravity/upright bodies are {gravity.body_names}, {upright.body_names}.")
+  if roll.body_names != expected or metric.body_names != expected:
+    raise SystemExit(f"12-D roll bodies are {roll.body_names}, {metric.body_names}.")
+
+
+def _expect_locked_spec(cfg) -> None:
+  """The 11-D spec holds the waist at zero."""
+  spec = cfg.scene.entities["robot"].spec_fn()
+  if not any(equality.name == "waist_fixed" for equality in spec.equalities):
+    raise SystemExit("Returning to 11-D dropped the waist equality.")
+
+
+def _action_std_matches_the_scheme() -> None:
+  """A knee-velocity overlay writes 10 stds and drops the tumble floor."""
+  overlay = default_overlay()
+  overlay["simulation"]["action_space"] = "knee_velocity"
+  agent = privileged_teacher_ppo_runner_cfg(max_iterations=1)
+  apply_ppo(agent, overlay)
+  distribution = agent["actor"]["distribution_cfg"]
+  init_std = distribution["init_std"]
+  std_min = distribution["std_min"]
+  expected_init, expected_floor = _std_pair("knee_velocity")
+  if init_std != expected_init or std_min != expected_floor:
+    raise SystemExit(f"knee_velocity action std is {init_std} / {std_min}.")
+  if len(init_std) != 10 or len(std_min) != 10:
+    raise SystemExit("knee_velocity action std is not 10-D.")
+  if STD_FLOOR_TUMBLE in std_min or INIT_STD_TUMBLE in init_std:
+    raise SystemExit("knee_velocity kept a tumble std entry.")
+
+
+def _tumble_threshold_and_std_floors() -> None:
+  """The Simulation threshold and the indented floors reach the live config."""
+  overlay = default_overlay()
+  overlay["simulation"]["knee_tumble_threshold"] = 1.4
+  overlay["hyperparams"]["std_floor_hip"] = 0.08
+  overlay["hyperparams"]["std_floor_tumble"] = 0.2
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(cfg, overlay)
+  tumble = cfg.actions["knee_tumble"]
+  if float(tumble.threshold) != 1.4 or float(tumble.hysteresis) != 0.5:
+    raise SystemExit(
+      f"Tumble threshold is {tumble.threshold}, hysteresis {tumble.hysteresis}."
+    )
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_policy_shape(play, overlay)
+  if float(play.actions["knee_tumble"].threshold) != 1.4:
+    raise SystemExit("Playback did not restore the knee tumble threshold.")
+  agent = privileged_teacher_ppo_runner_cfg(max_iterations=1)
+  apply_ppo(agent, overlay)
+  std_min = agent["actor"]["distribution_cfg"]["std_min"]
+  if std_min[:4] != [0.08, 0.08, 0.08, 0.08] or std_min[8] != 0.2:
+    raise SystemExit(f"Action floors are {std_min}.")
+  if std_min[4:8] != [STD_FLOOR_KNEE] * 4 or std_min[9:] != [STD_FLOOR_WHEEL] * 2:
+    raise SystemExit(f"An unedited floor moved: {std_min}.")
+  low = default_overlay()
+  low["simulation"]["knee_tumble_threshold"] = 0.2
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(cfg, low)
+  tumble = cfg.actions["knee_tumble"]
+  if float(tumble.threshold) != 0.2 or float(tumble.hysteresis) != 0.0:
+    raise SystemExit("A threshold under the old hysteresis was not accepted.")
+  dropped = default_overlay()
+  dropped["simulation"]["action_space"] = "knee_velocity"
+  dropped["simulation"]["knee_tumble_threshold"] = 1.4
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(cfg, dropped)
+  if "knee_tumble" in cfg.actions:
+    raise SystemExit("10-D kept a tumble term for the threshold.")
+
+
+def _std_floor_clamps_on_update() -> None:
+  """A std below its floor is clamped. A larger one is left alone."""
+  import torch
+
+  dist = PerActionGaussianDistribution(
+    3,
+    init_std=[0.3, 0.4, 0.5],
+    std_min=[0.05, 0.05, 0.15],
+  )
+  with torch.no_grad():
+    dist.std_param.copy_(torch.tensor([0.01, 0.4, 0.2]))
+  dist.update(torch.zeros(2, 3))
+  expected = torch.tensor([0.05, 0.4, 0.2])
+  if not torch.allclose(dist.std, expected):
+    raise SystemExit(f"Clamped std is {dist.std.detach().tolist()}, expected {expected.tolist()}.")
+  if "std_floor" in dist.state_dict() or "std_param" not in dist.state_dict():
+    raise SystemExit("The std floor was saved, or std_param is missing.")
+  try:
+    PerActionGaussianDistribution(3, init_std=[0.3, 0.4], std_min=[0.05, 0.05, 0.15])
+  except ValueError:
+    return
+  raise SystemExit("A short init_std was accepted.")
+
+
+def _std_pair(space_id: str) -> tuple[list[float], list[float]]:
+  """Initial std and floors for ``space_id`` from the shared constants."""
+  initial = expand_action_std(
+    space_id, INIT_STD_HIP, INIT_STD_KNEE, INIT_STD_TUMBLE, INIT_STD_WAIST, INIT_STD_WHEEL,
+  )
+  floors = expand_action_std(
+    space_id,
+    STD_FLOOR_HIP,
+    STD_FLOOR_KNEE,
+    STD_FLOOR_TUMBLE,
+    STD_FLOOR_WAIST,
+    STD_FLOOR_WHEEL,
+  )
+  return initial, floors
 
 
 def _privileged_actor_input() -> None:
@@ -325,7 +672,7 @@ def _velocity_ceiling_reaches_the_command() -> None:
   import torch
 
   from mjlab.tasks.velocity.mdp.velocity_command import (
-    _capped_forward_bounds,
+    _capped_span,
     _sample_span,
   )
 
@@ -344,11 +691,85 @@ def _velocity_ceiling_reaches_the_command() -> None:
   if cfg.commands["twist"].lin_vel_x_power != 1.0:
     raise SystemExit("Forward speed is not uniform on its range.")
   _ceiling_draw_is_uniform()
-  low, high = _capped_forward_bounds(-1.0, 1.0, torch.tensor([1.0, 0.2]))
+  low, high = _capped_span(-1.0, 1.0, torch.tensor([1.0, 0.2]))
   torch.manual_seed(0)
   drawn = _sample_span(torch.empty(2), low, high, 1.0)
   if float(drawn[0].abs()) > 1.0 + 1e-5 or float(drawn[1].abs()) > 0.2 + 1e-5:
     raise SystemExit(f"A ceiling did not contain the draw: {drawn.tolist()}.")
+
+
+def _angular_velocity_ceiling_reaches_the_command() -> None:
+  """A stair yaw ceiling cuts that column and leaves the yaw range and flat cap."""
+  overlay = default_overlay()
+  overlay["terrain"]["angular_velocity_ceiling"]["pyramid_stairs"] = 0.25
+  overlay["terrain"]["angular_velocity_ceiling"]["flat"] = 1.5
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(cfg, overlay)
+  ceilings = cfg.commands["twist"].ang_vel_z_ceiling
+  if ceilings["pyramid_stairs"] != 0.25 or ceilings["flat"] != 1.5:
+    raise SystemExit(f"Angular velocity ceilings are {ceilings}.")
+  if ceilings["wave"] != _ANGULAR_VELOCITY_COMMAND_CEILING_RAD_S:
+    raise SystemExit("Wave yaw ceiling changed when only flat and stairs were edited.")
+  if cfg.commands["twist"].ranges.ang_vel_z != _TRAIN_ANG_VEL_Z:
+    raise SystemExit("A terrain yaw ceiling changed the yaw command range.")
+  if cfg.commands["twist"].lin_vel_x_ceiling["flat"] != _VELOCITY_COMMAND_CEILING_M_S:
+    raise SystemExit("A yaw ceiling changed the forward ceiling.")
+
+
+def _reward_scales_reach_the_rewards() -> None:
+  """A listed reward takes its column scales, and an added reward can join."""
+  overlay = default_overlay()
+  for item in overlay["terrain"]["reward_scales"]:
+    item["scales"]["flat"] = 1.0
+    item["scales"]["wave"] = 0.5
+  overlay["terrain"]["reward_scales"].append({
+    "reward": "upright",
+    "scales": {name: 1.0 for name in overlay["terrain"]["columns"]},
+  })
+  cfg = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(cfg, overlay)
+  for name in ("hip_pose", "shin_level"):
+    scales = cfg.rewards[name].params["terrain_scale"]
+    if scales["flat"] != 1.0 or scales["wave"] != 0.5:
+      raise SystemExit(f"{name} terrain scales are {scales}.")
+    if scales["pyramid_stairs"] != 0.0:
+      raise SystemExit(f"{name} changed a column that was left at 0.")
+  if cfg.rewards["upright"].params["terrain_scale"]["flat"] != 1.0:
+    raise SystemExit("An added reward did not take its terrain scale.")
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_playback_terrain(play, overlay)
+  if play.rewards["hip_pose"].params["terrain_scale"]["flat"] != 1.0:
+    raise SystemExit("Playback did not take the flat hip-pose scale.")
+  removed = default_overlay()
+  removed["terrain"]["reward_scales"] = [
+    item for item in removed["terrain"]["reward_scales"] if item["reward"] != "hip_pose"
+  ]
+  bare = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(bare, removed)
+  if "terrain_scale" in bare.rewards["hip_pose"].params:
+    raise SystemExit("Removing hip pose left a terrain scale on that reward.")
+  try:
+    bad = default_overlay()
+    bad["terrain"]["reward_scales"] = [{"reward": "not_a_reward", "scales": {}}]
+    parse_overlay(bad)
+  except OverlayError:
+    pass
+  else:
+    raise SystemExit("An unknown terrain reward scale was accepted.")
+
+
+def _old_t_pose_scale_migrates() -> None:
+  """An overlay with the old shared T-pose scale becomes hip and shin scales."""
+  overlay = default_overlay()
+  overlay["terrain"].pop("reward_scales")
+  overlay["terrain"]["t_pose_reward_scale"] = {
+    name: 0.0 for name in overlay["terrain"]["columns"]
+  }
+  overlay["terrain"]["t_pose_reward_scale"]["flat"] = 2.0
+  parsed = parse_overlay(overlay)
+  listed = {item["reward"]: item["scales"] for item in parsed["terrain"]["reward_scales"]}
+  if listed["hip_pose"]["flat"] != 2.0 or listed["shin_level"]["flat"] != 2.0:
+    raise SystemExit(f"Old T-pose scales did not migrate: {listed}.")
 
 
 def _ceiling_draw_is_uniform() -> None:
@@ -366,6 +787,62 @@ def _ceiling_draw_is_uniform() -> None:
   )
   if float(draws.abs().max()) > 1.0 + 1e-5 or abs(float(draws.mean())) > 0.08:
     raise SystemExit("The open forward range is not a uniform draw on ±1 m/s.")
+
+
+def _playback_uses_the_armed_commands() -> None:
+  """Playback copies the Simulation command sampler and leaves timing alone."""
+  cfg = walter_fs_privileged_teacher_env_cfg(play=True, task="flat")
+  before = _command_snapshot(cfg)
+  apply_playback_commands(cfg, default_overlay())
+  if _command_snapshot(cfg) != before:
+    raise SystemExit("Default overlay changed the playback command.")
+  overlay = default_overlay()
+  overlay["simulation"]["lin_vel_x"] = [0.2, 0.8]
+  overlay["simulation"]["ang_vel_z"] = [-0.4, 0.4]
+  overlay["simulation"]["standing_fraction"] = 0.4
+  overlay["simulation"]["standing_yaw_fraction"] = 0.1
+  overlay["simulation"]["heading_fraction"] = 0.2
+  overlay["simulation"]["forward_fraction"] = 0.3
+  overlay["simulation"]["command_interval"] = [12, 14]
+  overlay["simulation"]["episode_length_s"] = 12.0
+  overlay["simulation"]["control_hz"] = 25
+  apply_playback_commands(cfg, overlay)
+  played = _command_snapshot(cfg)
+  expected = {
+    "lin_vel_x": (0.2, 0.8),
+    "ang_vel_z": (-0.4, 0.4),
+    "standing": 0.4,
+    "standing_yaw": 0.1,
+    "heading": 0.2,
+    "forward": 0.3,
+    "resample": (12.0, 14.0),
+  }
+  for name, value in expected.items():
+    if played[name] != value:
+      raise SystemExit(f"Playback {name} stayed {played[name]}.")
+  if played["episode"] != before["episode"] or played["decimation"] != before["decimation"]:
+    raise SystemExit("Playback command apply changed episode length or control rate.")
+  course = walter_fs_privileged_teacher_env_cfg(play=True, task="course")
+  pinned = _command_snapshot(course)
+  apply_playback_commands(course, overlay)
+  if _command_snapshot(course) != pinned:
+    raise SystemExit("Playback rewrote the pinned course command.")
+
+
+def _command_snapshot(cfg) -> dict:
+  """Command sampler fields playback is allowed to change, plus timing."""
+  twist = cfg.commands["twist"]
+  return {
+    "lin_vel_x": tuple(twist.ranges.lin_vel_x),
+    "ang_vel_z": tuple(twist.ranges.ang_vel_z),
+    "standing": twist.rel_standing_envs,
+    "standing_yaw": twist.standing_yaw_fraction,
+    "heading": twist.rel_heading_envs,
+    "forward": twist.rel_forward_envs,
+    "resample": tuple(twist.resampling_time_range),
+    "episode": cfg.episode_length_s,
+    "decimation": cfg.decimation,
+  }
 
 
 def _playback_uses_the_armed_terrain() -> None:
@@ -439,6 +916,79 @@ def _playback_difficulty_reaches_the_generator() -> None:
   spaced = tuple(TerrainGenerator(even)._row_difficulty(row) for row in range(2))
   if spaced != (0.0, 1.0):
     raise SystemExit(f"Even spacing is {spaced}.")
+
+
+def _stair_height_reaches_training_playback_and_debug() -> None:
+  """The easiest inverse-stair riser is the low end of the terrain stair range."""
+  overlay = default_overlay()
+  fresh = walter_fs_privileged_teacher_env_cfg(play=True)
+  before = _inverse_stair_range(fresh)
+  apply_debug_terrain(fresh, overlay)
+  if _inverse_stair_range(fresh) != before:
+    raise SystemExit("Default terrain changed the debug stair range.")
+  overlay["terrain"]["stair_height"] = [0.1, 0.22]
+  trained = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(trained, overlay)
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_playback_terrain(play, overlay)
+  debug = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_debug_terrain(debug, overlay)
+  for scene, label in ((trained, "Training"), (play, "Playback"), (debug, "Debug")):
+    if _inverse_stair_range(scene) != (0.1, 0.22):
+      raise SystemExit(f"{label} inverse stairs are {_inverse_stair_range(scene)}.")
+    border, climb = _easiest_inverse_risers(scene)
+    if abs(border - 0.1) > 1e-6 or abs(climb - 0.1) > 1e-6:
+      raise SystemExit(f"{label} easiest risers are border {border:.4f} m, climb {climb:.4f} m.")
+
+
+def _inverse_stair_range(cfg) -> tuple[float, float]:
+  """Configured min and max riser on the inverse-pyramid column."""
+  stair = cfg.scene.terrain.terrain_generator.sub_terrains["pyramid_stairs_inv"]
+  low, high = stair.step_height_range
+  return (float(low), float(high))
+
+
+def _easiest_inverse_risers(cfg) -> tuple[float, float]:
+  """Drop off the border and the step up out of the pit, at row 0."""
+  import mujoco
+  import numpy as np
+
+  generator = cfg.scene.terrain.terrain_generator
+  stair = generator.sub_terrains["pyramid_stairs_inv"]
+  difficulty = 0.0 if generator.row_difficulties is None else float(generator.row_difficulties[0])
+  stair.size = tuple(generator.size)
+  spec = mujoco.MjSpec()
+  spec.worldbody.add_body(name="terrain")
+  built = stair.function(difficulty, spec, np.random.default_rng(0))
+  runs = _centerline_runs(spec, stair.size)
+  border = runs[0][1] - runs[1][1]
+  floor = next(top for x0, top, x1 in runs if x0 - 1e-6 <= built.origin[0] <= x1 + 1e-6)
+  climb = next(top for x0, top, _x1 in runs if x0 > built.origin[0] + 1e-6 and abs(top - floor) > 1e-4)
+  return border, climb - floor
+
+
+def _centerline_runs(spec, size) -> list[tuple[float, float, float]]:
+  """Constant-height spans along the tile centerline, from low x to high x."""
+  import numpy as np
+
+  samples = np.linspace(0.0, size[0], 4001)
+  tops = np.full(samples.shape, -1e9)
+  for geom in spec.body("terrain").geoms:
+    cx, cy, cz = geom.pos
+    hx, hy, hz = geom.size
+    if abs(cy - size[1] / 2) > hy + 1e-6:
+      continue
+    covered = (samples >= cx - hx - 1e-9) & (samples <= cx + hx + 1e-9)
+    tops[covered] = np.maximum(tops[covered], cz + hz)
+  runs = []
+  current = None
+  for x, z in zip(samples, tops, strict=True):
+    if current is None or abs(z - current[1]) > 1e-4:
+      current = [float(x), float(z), float(x)]
+      runs.append(current)
+      continue
+    current[2] = float(x)
+  return [tuple(run) for run in runs]
 
 
 def _terrace_reaches_training_and_playback() -> None:
@@ -558,6 +1108,24 @@ def _unknown_action_space_rejected() -> None:
   raise SystemExit("install_action_space accepted an unknown id.")
 
 
+def _expect_hip_clip(cfg, both_directions: bool) -> None:
+  """11-D+ hips span the stop. The other schemes stay outward-only."""
+  clip = cfg.actions["hip_pos"].clip
+  if both_directions:
+    expected = {name: HIP_COMMAND_CLIP_BOTH for name in ("fl_hip", "fr_hip", "bl_hip", "br_hip")}
+    detail = "11-D+ hip clip"
+  else:
+    expected = {
+      "fl_hip": HIP_COMMAND_CLIP_FRONT,
+      "fr_hip": HIP_COMMAND_CLIP_FRONT,
+      "bl_hip": HIP_COMMAND_CLIP_REAR,
+      "br_hip": HIP_COMMAND_CLIP_REAR,
+    }
+    detail = "outward hip clip"
+  if clip != expected:
+    raise SystemExit(f"{detail} is {clip}.")
+
+
 def _knee_servo(cfg) -> tuple[float, float]:
   """Knee stiffness and damping on a teacher config."""
   robot = cfg.scene.entities["robot"]
@@ -577,6 +1145,26 @@ def _write_layout(fingerprint: dict):
   folder = Path(tempfile.mkdtemp())
   (folder / "layout.json").write_text(json.dumps(fingerprint))
   return folder / "model_0.pt"
+
+
+def _wave_scale_reaches_the_grid() -> None:
+  """Wave scale is the wavelength in meters and leaves amplitude alone."""
+  fresh = walter_fs_privileged_teacher_env_cfg(play=False)
+  stock = fresh.scene.terrain.terrain_generator.sub_terrains["wave"]
+  overlay = default_overlay()
+  if overlay["terrain"]["wave_scale"] != stock.wavelength:
+    raise SystemExit("Wave scale default is not the wavelength the builder uses.")
+  overlay["terrain"]["wave_scale"] = 3.0
+  trained = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(trained, overlay)
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_playback_terrain(play, overlay)
+  for scene, label in ((trained, "Training"), (play, "Playback")):
+    wave = scene.scene.terrain.terrain_generator.sub_terrains["wave"]
+    if abs(wave.wavelength - 3.0) > 1e-9:
+      raise SystemExit(f"{label} wave scale is {wave.wavelength}.")
+    if wave.amplitude_range != stock.amplitude_range:
+      raise SystemExit(f"{label} wave scale changed the amplitude.")
 
 
 def _cube_width_reaches_the_grid() -> None:
@@ -629,9 +1217,17 @@ def _snapshot(cfg) -> dict:
     "action_space": tuple(cfg.actions),
     "knee_stiffness": _knee_servo(cfg)[0],
     "lin_vel_x": tuple(cfg.commands["twist"].ranges.lin_vel_x),
+    "resample": tuple(cfg.commands["twist"].resampling_time_range),
     "velocity_ceiling": tuple(cfg.commands["twist"].lin_vel_x_ceiling.items()),
+    "angular_velocity_ceiling": tuple(cfg.commands["twist"].ang_vel_z_ceiling.items()),
+    "hip_pose_scale": tuple(cfg.rewards["hip_pose"].params["terrain_scale"].items()),
+    "shin_level_scale": tuple(cfg.rewards["shin_level"].params["terrain_scale"].items()),
     "terrace": _terrace_shape(cfg),
     "cube_width": cfg.scene.terrain.terrain_generator.sub_terrains["random_grid"].grid_width,
+    "wave_scale": cfg.scene.terrain.terrain_generator.sub_terrains["wave"].wavelength,
+    "wave_amplitude": tuple(
+      cfg.scene.terrain.terrain_generator.sub_terrains["wave"].amplitude_range
+    ),
   }
 
 

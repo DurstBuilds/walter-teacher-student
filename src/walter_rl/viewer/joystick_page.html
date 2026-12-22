@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WaLTER twist joystick</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #1b1d21;
+      --pad: #2a2e36;
+      --ring: #4b5568;
+      --knob: #7dd3fc;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.35 system-ui, sans-serif;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding: 8px;
+      user-select: none;
+    }
+    #pad {
+      width: 220px;
+      height: 220px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 50% 45%, #343a46, var(--pad));
+      border: 2px solid var(--ring);
+      position: relative;
+      touch-action: none;
+      cursor: pointer;
+    }
+    #knob {
+      width: 56px;
+      height: 56px;
+      border-radius: 50%;
+      background: var(--knob);
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+      pointer-events: none;
+    }
+    #status {
+      color: var(--muted);
+      text-align: center;
+      max-width: 280px;
+    }
+    .hint {
+      color: var(--muted);
+      text-align: center;
+      max-width: 280px;
+    }
+  </style>
+</head>
+<body>
+  <div id="pad" aria-label="Twist joystick">
+    <div id="knob"></div>
+  </div>
+  <div class="hint">Drag the pad, or press a gamepad button so the browser exposes the controller.</div>
+  <div id="status">disconnected · no gamepad (press a button) · fwd 0.00 turn 0.00 · mouse</div>
+  <script>
+    const WS_PORT = __WS_PORT__;
+    const SEND_HZ = 30;
+    const STICK_OVERRIDE = 0.05;
+    const PAD_SIZE = 220;
+    const KNOB_SIZE = 56;
+    const pad = document.getElementById("pad");
+    const knob = document.getElementById("knob");
+    const statusEl = document.getElementById("status");
+
+    let mouseFwd = 0;
+    let mouseTurn = 0;
+    let padFwd = 0;
+    let padTurn = 0;
+    let source = "mouse";
+    let gamepadId = "";
+    let socket = null;
+    let connected = false;
+    let dragging = false;
+
+    function clamp(value, lo, hi) {
+      return Math.min(hi, Math.max(lo, value));
+    }
+
+    function setKnob(fwd, turn) {
+      const radius = (PAD_SIZE - KNOB_SIZE) / 2;
+      const x = -turn * radius;
+      const y = -fwd * radius;
+      knob.style.transform = "translate(calc(-50% + " + x + "px), calc(-50% + " + y + "px))";
+    }
+
+    function pointerToAxes(event) {
+      const rect = pad.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const radius = rect.width / 2;
+      let dx = (event.clientX - cx) / radius;
+      let dy = (event.clientY - cy) / radius;
+      const mag = Math.hypot(dx, dy);
+      if (mag > 1) {
+        dx /= mag;
+        dy /= mag;
+      }
+      mouseFwd = clamp(-dy, -1, 1);
+      mouseTurn = clamp(-dx, -1, 1);
+    }
+
+    pad.addEventListener("pointerdown", (event) => {
+      dragging = true;
+      pad.setPointerCapture(event.pointerId);
+      pointerToAxes(event);
+    });
+    pad.addEventListener("pointermove", (event) => {
+      if (!dragging) {
+        return;
+      }
+      pointerToAxes(event);
+    });
+    function releasePad(event) {
+      if (!dragging) {
+        return;
+      }
+      dragging = false;
+      mouseFwd = 0;
+      mouseTurn = 0;
+      if (event && pad.hasPointerCapture(event.pointerId)) {
+        pad.releasePointerCapture(event.pointerId);
+      }
+    }
+    pad.addEventListener("pointerup", releasePad);
+    pad.addEventListener("pointercancel", releasePad);
+
+    function firstGamepad() {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      for (const padInfo of pads) {
+        if (padInfo) {
+          return padInfo;
+        }
+      }
+      return null;
+    }
+
+    function readGamepad() {
+      const padInfo = firstGamepad();
+      if (!padInfo) {
+        gamepadId = "";
+        padFwd = 0;
+        padTurn = 0;
+        return false;
+      }
+      gamepadId = padInfo.id || "gamepad";
+      const leftY = padInfo.axes.length > 1 ? padInfo.axes[1] : 0;
+      const rightX = padInfo.axes.length > 2 ? padInfo.axes[2] : 0;
+      padFwd = clamp(-leftY, -1, 1);
+      padTurn = clamp(-rightX, -1, 1);
+      return Math.abs(leftY) > STICK_OVERRIDE || Math.abs(rightX) > STICK_OVERRIDE;
+    }
+
+    function currentCommand() {
+      const gamepadActive = readGamepad();
+      if (gamepadActive) {
+        source = "gamepad";
+        return { fwd: padFwd, turn: padTurn };
+      }
+      source = "mouse";
+      return { fwd: mouseFwd, turn: mouseTurn };
+    }
+
+    function renderStatus(command) {
+      const link = connected ? "connected" : "disconnected";
+      const padLabel = gamepadId ? gamepadId : "no gamepad (press a button)";
+      statusEl.textContent =
+        link + " · " + padLabel +
+        " · fwd " + command.fwd.toFixed(2) +
+        " turn " + command.turn.toFixed(2) +
+        " · " + source;
+    }
+
+    function connect() {
+      const url = "ws://" + location.hostname + ":" + WS_PORT;
+      socket = new WebSocket(url);
+      socket.addEventListener("open", () => {
+        connected = true;
+      });
+      socket.addEventListener("close", () => {
+        connected = false;
+        socket = null;
+        setTimeout(connect, 1000);
+      });
+      socket.addEventListener("error", () => {
+        if (socket) {
+          socket.close();
+        }
+      });
+    }
+
+    function sendLoop() {
+      const command = currentCommand();
+      setKnob(command.fwd, command.turn);
+      renderStatus(command);
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ fwd: command.fwd, turn: command.turn }));
+      }
+    }
+
+    function frame() {
+      currentCommand();
+      requestAnimationFrame(frame);
+    }
+
+    connect();
+    setInterval(sendLoop, 1000 / SEND_HZ);
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>

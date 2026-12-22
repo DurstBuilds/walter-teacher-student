@@ -352,3 +352,77 @@ class KneeTumbleAction(BaseAction):
     coast = torch.full_like(excess, self._coast_speed)
     stopped = torch.zeros_like(excess)
     return torch.where(fast, excess * self._scale, torch.where(coasting, coast, stopped))
+
+
+class EqualKneeTumbleActionCfg(KneeTumbleActionCfg):
+  """Same tumble command as :class:`KneeTumbleActionCfg`, tracked as one angle.
+
+  Above the threshold the four shins share a world angle that advances at
+  the excess speed. Position control holds them on that angle, so a knee
+  that falls behind is pulled back into line instead of keeping its own speed.
+  """
+
+  def build(self, env: ManagerBasedRlEnv) -> EqualKneeTumbleAction:
+    return EqualKneeTumbleAction(self, env)
+
+
+class EqualKneeTumbleAction(KneeTumbleAction):
+  """Spin all four knees by advancing one shared shin angle."""
+
+  cfg: EqualKneeTumbleActionCfg
+
+  def __init__(self, cfg: EqualKneeTumbleActionCfg, env: ManagerBasedRlEnv):
+    super().__init__(cfg, env)
+    self._shared_angle = torch.zeros(self.num_envs, device=self.device)
+    self._physics_dt = float(env.physics_dt)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    """Drop the shared angle so a new episode does not inherit a spin."""
+    super().reset(env_ids)
+    if env_ids is None:
+      env_ids = slice(None)
+    self._shared_angle[env_ids] = 0.0
+
+  def apply_actions(self) -> None:
+    """Advance the shared angle, then let the velocity tumble write the coast.
+
+    The fast branch overwrites that write. Each shin is commanded to the
+    shared angle, with a knee rate that keeps the angle moving at the excess
+    speed while the hip moves.
+    """
+    joints = self._entity.data.joint_pos
+    fast = self._latched_step()
+    self._advance_shared_angle(fast, joints)
+    super().apply_actions()
+    self._write_shared_targets(fast, joints)
+
+  def _advance_shared_angle(self, fast: torch.Tensor, joints: torch.Tensor) -> None:
+    """Seed the angle from the shins when the spin starts, then integrate it."""
+    shin = _wrap_to_pi(
+      joints[:, self._hip_ids] + self._axis_signs * joints[:, self._knee_ids]
+    )
+    mean = torch.atan2(shin.sin().mean(dim=-1), shin.cos().mean(dim=-1))
+    rising = fast & ~self._fast
+    self._shared_angle = torch.where(rising, mean, self._shared_angle)
+    omega = (self._raw_actions[:, 0] - self.cfg.threshold).clamp(min=0.0) * self._scale
+    step = torch.where(fast, omega * self._physics_dt, torch.zeros_like(omega))
+    self._shared_angle = self._shared_angle + step
+
+  def _write_shared_targets(self, fast: torch.Tensor, joints: torch.Tensor) -> None:
+    """Hold every shin on the shared angle while the fast spin is on."""
+    current = joints[:, self._knee_ids]
+    hip = joints[:, self._hip_ids]
+    primary = self._axis_signs * (self._shared_angle.unsqueeze(-1) - hip)
+    synced = current + _wrap_to_pi(primary - current)
+    hip_vel = self._entity.data.joint_vel[:, self._hip_ids]
+    omega = (self._raw_actions[:, 0] - self.cfg.threshold).clamp(min=0.0) * self._scale
+    rate = self._axis_signs * (omega.unsqueeze(-1) - hip_vel)
+    fast_col = fast.unsqueeze(-1)
+    pose = self._entity.data.joint_pos_target[:, self._knee_ids]
+    held = self._entity.data.joint_vel_target[:, self._knee_ids]
+    self._entity.set_joint_position_target(
+      torch.where(fast_col, synced, pose), joint_ids=self._knee_ids
+    )
+    self._entity.set_joint_velocity_target(
+      torch.where(fast_col, rate, held), joint_ids=self._knee_ids
+    )

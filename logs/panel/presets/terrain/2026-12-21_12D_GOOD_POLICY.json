@@ -1,0 +1,136 @@
+{
+  "reward_scales": [
+    {
+      "reward": "hip_pose",
+      "scales": {
+        "flat": 1.0,
+        "speed_bump_round": 1.0,
+        "speed_bump_square": 1.0,
+        "random_grid": 0.2,
+        "pyramid_stairs_inv": 1.0,
+        "terrace_stairs": 1.0,
+        "pyramid_stairs": 0.5,
+        "random_rough": 0.0,
+        "wave": 0.5
+      }
+    },
+    {
+      "reward": "shin_level",
+      "scales": {
+        "flat": 1.0,
+        "speed_bump_round": 1.0,
+        "speed_bump_square": 1.0,
+        "random_grid": 0.2,
+        "pyramid_stairs_inv": 1.0,
+        "terrace_stairs": 1.0,
+        "pyramid_stairs": 0.5,
+        "random_rough": 0.0,
+        "wave": 0.5
+      }
+    },
+    {
+      "reward": "upright",
+      "scales": {
+        "flat": 5.0,
+        "speed_bump_round": 1.0,
+        "speed_bump_square": 1.0,
+        "random_grid": 2.0,
+        "pyramid_stairs_inv": 0.2,
+        "terrace_stairs": 0.5,
+        "pyramid_stairs": 0.2,
+        "random_rough": 1.0,
+        "wave": 5.0
+      }
+    },
+    {
+      "reward": "flat_tumble",
+      "scales": {
+        "flat": 2.0,
+        "speed_bump_round": 1.0,
+        "speed_bump_square": 1.0,
+        "random_grid": 1.0,
+        "pyramid_stairs_inv": 1.0,
+        "terrace_stairs": 1.5,
+        "pyramid_stairs": 1.0,
+        "random_rough": 1.0,
+        "wave": 2.0
+      }
+    },
+    {
+      "reward": "predictive_tumble",
+      "scales": {
+        "flat": 0.0,
+        "speed_bump_round": 1.0,
+        "speed_bump_square": 1.0,
+        "random_grid": 0.2,
+        "pyramid_stairs_inv": 1.0,
+        "terrace_stairs": 1.0,
+        "pyramid_stairs": 0.0,
+        "random_rough": 1.0,
+        "wave": 0.0
+      }
+    }
+  ],
+  "columns": {
+    "flat": true,
+    "wave": true,
+    "speed_bump_round": true,
+    "speed_bump_square": true,
+    "pyramid_stairs_inv": true,
+    "pyramid_stairs": true,
+    "terrace_stairs": true,
+    "random_rough": false,
+    "random_grid": true
+  },
+  "velocity_ceiling": {
+    "flat": 3.0,
+    "wave": 2.0,
+    "speed_bump_round": 1.5,
+    "speed_bump_square": 1.5,
+    "pyramid_stairs_inv": 1.0,
+    "pyramid_stairs": 1.0,
+    "terrace_stairs": 1.0,
+    "random_rough": 1.0,
+    "random_grid": 1.0
+  },
+  "angular_velocity_ceiling": {
+    "flat": 2.0,
+    "wave": 1.0,
+    "speed_bump_round": 0.5,
+    "speed_bump_square": 0.5,
+    "pyramid_stairs_inv": 0.1,
+    "pyramid_stairs": 0.25,
+    "terrace_stairs": 0.0,
+    "random_rough": 1.0,
+    "random_grid": 0.5
+  },
+  "bump_radii": [
+    0.8,
+    1.0,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.25,
+    2.5,
+    2.75,
+    2.8
+  ],
+  "wave_amplitude": [
+    0.15,
+    0.25
+  ],
+  "wave_scale": 3.0,
+  "stair_height": [
+    0.08,
+    0.22
+  ],
+  "terrace_steps": 4,
+  "terrace_landing_m": 2.0,
+  "terrace_step_width": 0.3,
+  "cube_height_scale": 0.6,
+  "cube_width": 1.0,
+  "num_rows": 10,
+  "tile_x": 10.0,
+  "tile_y": 10.0
+}

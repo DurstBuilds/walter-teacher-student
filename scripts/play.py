@@ -20,6 +20,7 @@ from mjlab.viewer import NativeMujocoViewer
 
 from walter_rl.panel.overlay import (
   OverlayError,
+  apply_playback_commands,
   apply_playback_rewards,
   apply_playback_terrain,
   install_checkpoint_policy,
@@ -76,6 +77,7 @@ def _checkpoint_policy(
   try:
     apply_playback_terrain(cfg, overlay)
     apply_playback_rewards(cfg, overlay)
+    apply_playback_commands(cfg, overlay)
   except OverlayError as exc:
     raise SystemExit(str(exc)) from exc
   env = ManagerBasedRlEnv(cfg, device=device)

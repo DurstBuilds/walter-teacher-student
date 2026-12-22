@@ -28,7 +28,7 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   walter_fs_privileged_teacher_env_cfg,
 )
 
-_MAX_CLIP_S = 15.0
+_MAX_CLIP_S = 20.0
 _VIDEO_WIDTH = 640
 _VIDEO_HEIGHT = 480
 # Course play mode sits at 6 m. Three quarters of that is a 25% zoom in.
@@ -190,7 +190,7 @@ def _require_checkpoint(checkpoint: Path) -> Path:
 
 
 def _clip_seconds(seconds: float) -> float:
-  """Keep the clip inside (0, 15] seconds."""
+  """Keep the clip inside (0, 20] seconds."""
   if seconds <= 0:
     raise SystemExit("--seconds must be positive.")
   if seconds > _MAX_CLIP_S:

@@ -31,6 +31,7 @@ _REWARD_PARAM_KEYS = (
   "force_ref",
   "speed",
   "min_height",
+  "deadzone",
 )
 
 if TYPE_CHECKING:

@@ -56,6 +56,7 @@ from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
   DEFAULT_ACTION_SPACE,
   install_action_space,
 )
+from walter_rl.tasks.velocity.mdp.velocity_command import walter_twist_cfg
 from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityActionCfg
 from walter_rl.tasks.velocity.mdp.course import course_generator_cfg
 from walter_rl.tasks.velocity.mdp.speed_bump import BoxSpeedBumpCfg, HfSpeedBumpRoundCfg
@@ -70,15 +71,19 @@ from walter_rl.assets.walter_fs.walter_constants import (
   get_walter_fs_robot_cfg,
 )
 from walter_rl.tasks.velocity.mdp import (
+  BACKWARD_PITCH_DEADZONE,
   CLIMB_PROGRESS_MIN_HEIGHT,
   CLIMB_PROGRESS_SPEED,
+  PREDICTIVE_TUMBLE_ACTION_CAP,
   PREDICTIVE_TUMBLE_COMMAND_MIN,
   PREDICTIVE_TUMBLE_STEP_RADII,
   TUMBLE_CLIMB_COMMAND_MIN,
   TUMBLE_CLIMB_STALL_SPEED,
+  TUMBLE_WHEEL_SPEED_STD,
   action_rate_l2,
   actual_linear_velocity,
   actual_yaw_rate,
+  backward_pitch,
   body_ang_vel_xy_l2,
   body_roll_l2,
   climb_progress,
@@ -91,8 +96,11 @@ from walter_rl.tasks.velocity.mdp import (
   finite_joint_vel_rel,
   finite_projected_gravity,
   flat_tumble,
+  heading_error,
+  heading_sincos,
   hip_inward,
   hip_pose,
+  wrap_terrain_scale,
   joint_pos_sincos,
   left_spawn_tile,
   limb_torque_l2,
@@ -109,8 +117,10 @@ from walter_rl.tasks.velocity.mdp import (
   torso_contact_flag,
   track_body_forward,
   track_yaw_rate,
+  tumble_action_rate_l2,
   tumble_climb,
   tumble_switch,
+  tumble_wheel_speed,
   wheel_contact_flags,
   wheel_contact_force,
   wheel_contact_fraction,
@@ -125,11 +135,17 @@ from walter_rl.tasks.velocity.mdp import (
 # Privileged 11-D teacher (--teacher training). Hips 4, knee sin 4, tumble 1, wheels 2.
 TEACHER_FORWARD_TRACK_WEIGHT = 2.0
 TEACHER_YAW_TRACK_WEIGHT = 1.5
+# 1 - cos(heading error): 0 aligned, 1 at 90 degrees, 2 reversed.
+TEACHER_HEADING_WEIGHT = -1.0
 # Product of the forward and yaw kernels. Full weight only when both match.
 TEACHER_COMBINED_TRACK_WEIGHT = 2.0
 TEACHER_UPRIGHT_WEIGHT = -1.0  # 1 + g_z is 0 level, 1 on the side.
+# Squared nose-up pitch past 30 degrees, while tumbling on a climb.
+TEACHER_BACKWARD_PITCH_WEIGHT = -4.0
 TEACHER_WHEEL_CONTACT_WEIGHT = 1.5  # Eight of eight wheels on ground → full weight.
 TEACHER_ACTION_RATE_WEIGHT = -0.1
+# Squared change of the raw tumble action. 0 when knee_tumble is absent.
+TEACHER_TUMBLE_ACTION_RATE_WEIGHT = -0.1
 TEACHER_LIMB_TORQUE_WEIGHT = -1.0e-4
 TEACHER_ROLL_PITCH_WEIGHT = -0.01
 # Raw term is ``min(1, (F/25)²)``; weight scales the capped penalty.
@@ -142,18 +158,24 @@ TEACHER_COT_WEIGHT = 0.0  # Default weight; the panel curriculum ramp overrides 
 TEACHER_RIDE_HEIGHT_WEIGHT = 0.2
 # Raw tumble action, capped at the spin threshold, while stalled on a climb.
 TEACHER_TUMBLE_CLIMB_WEIGHT = 0.15
-# Raw tumble action, capped at 3, while the scan shows an upward step.
+# Capped tumble action minus the spin threshold, on an upward step.
 TEACHER_PREDICTIVE_TUMBLE_WEIGHT = 0.15
-# m/s along the spawn heading while tumbling on a bump, stairs, or cubes.
+# Ground speed along the integrated heading while tumbling on a bump, inverse stairs, or cubes.
 TEACHER_CLIMB_PROGRESS_WEIGHT = 2.0
 # Mean squared hip angle from the thigh-down T-pose.
 TEACHER_HIP_POSE_WEIGHT = -0.5
+# Mean squared inward hip angle. Outward splay and a vertical thigh are 0.
+TEACHER_HIP_INWARD_WEIGHT = -0.5
 # Mean squared world shin angle from the T-pose horizontal.
 TEACHER_SHIN_LEVEL_WEIGHT = -0.1
-# Absolute tumble action when the scan sees no tall object, and always on waves.
+# Per-column multiplier on hip pose and shin level. 0 leaves both terms off.
+TEACHER_T_POSE_REWARD_SCALE = 0.0
+# Absolute tumble action above the panel spin threshold when the forward window is short, and always on waves.
 TEACHER_FLAT_TUMBLE_WEIGHT = -0.5
 # 1 when the tumble action crosses the spin threshold. Chatter pays every step.
 TEACHER_TUMBLE_SWITCH_WEIGHT = -0.5
+# 1 - exp(-mean axle rate² / std²) while the tumble action is above 1.
+TEACHER_TUMBLE_WHEEL_SPEED_WEIGHT = -0.5
 # Sum of absolute actions while linear and yaw commands are both zero.
 TEACHER_STAND_STILL_WEIGHT = -0.1
 TEACHER_STUCK_WEIGHT = -10.0  # 1 while commanded forward and barely moving.
@@ -368,6 +390,12 @@ def _hip_pos_term() -> ObservationTermCfg:
 _FRONT_FACE_X = 0.46
 
 
+# Locked schemes read attitude on the rear root. The 12-D waist scheme
+# reads the front torso, which can twist away from that root.
+_REAR_TORSO = "back_torso"
+_FRONT_TORSO = "front_torso"
+
+
 def _projected_gravity_term() -> ObservationTermCfg:
   """Torso gravity direction, without IMU noise."""
   return ObservationTermCfg(
@@ -389,10 +417,14 @@ _VELOCITY_COMMAND_CEILING_M_S = max(abs(_TRAIN_LIN_VEL_X[0]), abs(_TRAIN_LIN_VEL
 _TRAIN_LIN_VEL_X_POWER = 1.0
 # Uniform yaw rate, rad/s. One quarter of resamples are forced to zero.
 _TRAIN_ANG_VEL_Z = (-1.0, 1.0)
+# Per-column cap on yaw. The default matches the range, so it does not cut.
+_ANGULAR_VELOCITY_COMMAND_CEILING_RAD_S = max(abs(_TRAIN_ANG_VEL_Z[0]), abs(_TRAIN_ANG_VEL_Z[1]))
 _TRAIN_ZERO_YAW_PROB = 0.25
 _TRAIN_STANDING_PROB = 0.15
 # Share of those zero-linear commands that still yaw. The rest are a full stop.
 _TRAIN_STANDING_YAW_FRACTION = 0.5
+# Seconds until the next command. Each draw picks a new wait in this window.
+_COMMAND_RESAMPLE_S = (10.0, 15.0)
 
 
 def _configure_simple_commands(cfg: ManagerBasedRlEnvCfg) -> None:
@@ -401,7 +433,8 @@ def _configure_simple_commands(cfg: ManagerBasedRlEnvCfg) -> None:
   Forward speed is drawn uniformly from -1 to 1 m/s. Yaw rate
   is uniform on ±1 rad/s, then set to zero on 25% of resamples. Fifteen
   percent of resamples have zero linear speed. Half of those keep a yaw
-  rate, and the other half are a full stop.
+  rate, and the other half are a full stop. The next draw waits 10 to 15
+  seconds.
   """
   twist = cfg.commands["twist"]
   assert isinstance(twist, UniformVelocityCommandCfg)
@@ -417,6 +450,7 @@ def _configure_simple_commands(cfg: ManagerBasedRlEnvCfg) -> None:
   twist.ranges.lin_vel_x = _TRAIN_LIN_VEL_X
   twist.ranges.lin_vel_y = (0.0, 0.0)
   twist.ranges.ang_vel_z = _TRAIN_ANG_VEL_Z
+  twist.resampling_time_range = _COMMAND_RESAMPLE_S
   twist.ranges.heading = None
   twist.ranges.ride_height = None
   cfg.curriculum.pop("command_vel", None)
@@ -573,6 +607,7 @@ def _configure_actions(cfg: ManagerBasedRlEnvCfg) -> None:
 
 def _configure_commands(cfg: ManagerBasedRlEnvCfg) -> None:
   """Track forward speed, yaw, and ride height. Lateral speed stays at zero."""
+  cfg.commands["twist"] = walter_twist_cfg(cfg.commands["twist"])
   twist = cfg.commands["twist"]
   assert isinstance(twist, UniformVelocityCommandCfg)
   twist.rel_standing_envs = 0.02
@@ -792,21 +827,17 @@ def _switch_to_flat_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
 
 
 # Privileged height scan, in the back_torso frame. The waist is 0.164942 m
-# forward of that origin, and the nose is _FRONT_FACE_X ahead of the waist.
-# The front ray is 0.5 m past the nose. Length is a whole number of 5 cm
-# cells, so that ray lands on the lookahead and the rear ray stays behind
-# the rear face.
+# forward of that origin. The front collision box runs from that waist to
+# the nose, so its center is halfway to _FRONT_FACE_X. The grid stays on
+# that center for every length: a longer scan reaches farther ahead and behind.
 _WAIST_FROM_ROOT_X = 0.164942
-_TEACHER_SCAN_LOOKAHEAD_M = 0.5
+_FRONT_BODY_CENTER_X = _WAIST_FROM_ROOT_X + _FRONT_FACE_X / 2
 _TEACHER_SCAN_RESOLUTION = 0.05
 _TEACHER_SCAN_WIDTH = 0.6
 _TEACHER_SCAN_LENGTH = 1.3
-_TEACHER_SCAN_FRONT_X = (
-  _WAIST_FROM_ROOT_X + _FRONT_FACE_X + _TEACHER_SCAN_LOOKAHEAD_M
-)
 _TEACHER_SCAN_SIZE = (_TEACHER_SCAN_LENGTH, _TEACHER_SCAN_WIDTH)
-_TEACHER_SCAN_OFFSET = (_TEACHER_SCAN_FRONT_X - _TEACHER_SCAN_LENGTH / 2, 0.0)
-# The 1.0 m by 0.6 m grid used before the lookahead was extended. Checkpoints
+_TEACHER_SCAN_OFFSET = (_FRONT_BODY_CENTER_X, 0.0)
+# The 1.0 m by 0.6 m grid from before the scan grew to 1.3 m. Checkpoints
 # from that run have a 298-wide privileged encoder and cannot see the new rays.
 _LEGACY_SCAN_SIZE = (1.0, 0.6)
 _LEGACY_SCAN_OFFSET = (0.35, 0.0)
@@ -814,6 +845,8 @@ _LEGACY_SCAN_OFFSET = (0.35, 0.0)
 _PRIVILEGED_FIXED_DIM = 3 + 8 + 8 + 6
 _TEACHER_ROWS = 10
 _TEACHER_TILE_SIZE = (8.0, 8.0)
+# Four waves across the inner 7.6 m of the default 8 m tile, with a 0.25 m border.
+TEACHER_WAVE_SCALE_M = 1.9
 # Bump height in wheel radii. Row 0 is 0.5 R. Row 2 is 1 R, where a wheel
 # can no longer roll the crest, and later rows keep climbing.
 TEACHER_BUMP_HEIGHT_R = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75)
@@ -920,7 +953,7 @@ def _install_teacher_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
 
 
 def _install_velocity_ceilings(cfg: ManagerBasedRlEnvCfg) -> None:
-  """Cap each column's forward command at the global speed until the panel edits it."""
+  """Cap each column's forward and yaw commands at the global ranges until the panel edits them."""
   twist = cfg.commands["twist"]
   assert isinstance(twist, UniformVelocityCommandCfg)
   generator = cfg.scene.terrain.terrain_generator if cfg.scene.terrain is not None else None
@@ -929,6 +962,9 @@ def _install_velocity_ceilings(cfg: ManagerBasedRlEnvCfg) -> None:
   twist.lin_vel_x_ceiling = {
     name: _VELOCITY_COMMAND_CEILING_M_S for name in generator.sub_terrains
   }
+  twist.ang_vel_z_ceiling = {
+    name: _ANGULAR_VELOCITY_COMMAND_CEILING_RAD_S for name in generator.sub_terrains
+  }
 
 
 def _teacher_sub_terrains() -> dict:
@@ -936,7 +972,11 @@ def _teacher_sub_terrains() -> dict:
   rough = replace(random_rough(proportion=1.0), scale_with_difficulty=True)
   return {
     "flat": flat(proportion=1.0),
-    "wave": wave_terrain(proportion=1.0, amplitude_range=(0.0, 0.12)),
+    "wave": wave_terrain(
+      proportion=1.0,
+      amplitude_range=(0.0, 0.12),
+      wavelength=TEACHER_WAVE_SCALE_M,
+    ),
     "speed_bump_round": HfSpeedBumpRoundCfg(
       proportion=1.0,
       terrain_name="speed_bump_round",
@@ -1009,9 +1049,9 @@ def apply_checkpoint_height_scan(
 ) -> None:
   """Use the height grid this checkpoint's encoder was trained on.
 
-  A newer run reaches 0.5 m past the nose. An older checkpoint still expects
-  the 1.0 m by 0.6 m grid. The scan is swapped before the environment is
-  built so the encoder width matches ``encoder.0.weight``.
+  A newer run centers a 1.3 m scan on the front body. An older checkpoint
+  still expects the 1.0 m by 0.6 m grid. The scan is swapped before the
+  environment is built so the encoder width matches ``encoder.0.weight``.
   """
   privileged_dim = _encoder_privileged_dim(checkpoint)
   size, offset = _scan_layout_for_dim(privileged_dim)
@@ -1024,7 +1064,7 @@ def apply_checkpoint_height_scan(
   if size != _TEACHER_SCAN_SIZE:
     print(
       "[INFO] Checkpoint height scan is 1.0 m by 0.6 m. "
-      "New training uses the 1.3 m scan that reaches 0.5 m past the nose."
+      "New training uses the 1.3 m scan centered on the front body."
     )
 
 
@@ -1075,7 +1115,7 @@ def _privileged_scan_sensor(cfg: ManagerBasedRlEnvCfg) -> RayCastSensorCfg:
 
 
 def _privileged_height_scan() -> RayCastSensorCfg:
-  """Yaw-aligned scan on the back torso, covering the body and 0.5 m past the nose."""
+  """Yaw-aligned scan on the back torso, centered on the front body."""
   return RayCastSensorCfg(
     name="privileged_height_scan",
     frame=ObjRef(type="body", name="back_torso", entity="robot"),
@@ -1122,11 +1162,109 @@ def _install_teacher_observations(cfg: ManagerBasedRlEnvCfg) -> None:
   }
 
 
+_WAIST_JOINT = ("waist",)
+
+
+def sync_attitude_body(cfg: ManagerBasedRlEnvCfg, use_front: bool) -> None:
+  """Point the upright vector and the roll penalty at one torso.
+
+  The 12-D scheme uses ``front_torso``. Locked schemes keep the rear root.
+  A config that has not installed observations or rewards yet is left alone.
+  """
+  body = _FRONT_TORSO if use_front else _REAR_TORSO
+  _set_projected_gravity_body(cfg, body if use_front else None)
+  _set_term_body(getattr(cfg, "rewards", None), "upright", body)
+  roll_body = body if use_front else None
+  _set_term_body(getattr(cfg, "rewards", None), "body_roll_l2", roll_body)
+  _set_term_body(getattr(cfg, "metrics", None), "body_roll_l2", roll_body)
+
+
+def _set_projected_gravity_body(cfg: ManagerBasedRlEnvCfg, body: str | None) -> None:
+  """Write the projected-gravity body, or the root when ``body`` is None."""
+  observations = getattr(cfg, "observations", None)
+  if not isinstance(observations, dict) or "proprio" not in observations:
+    return
+  term = observations["proprio"].terms.get("projected_gravity")
+  if term is None:
+    return
+  term.params["asset_cfg"] = _attitude_asset(body)
+
+
+def _set_term_body(terms: dict | None, name: str, body: str | None) -> None:
+  """Write one reward or metric body. Missing managers are left alone."""
+  if not isinstance(terms, dict) or name not in terms:
+    return
+  terms[name].params["asset_cfg"] = _attitude_asset(body)
+
+
+def _attitude_asset(body: str | None) -> SceneEntityCfg:
+  """Robot asset, optionally pinned to one torso link."""
+  if body is None:
+    return SceneEntityCfg("robot")
+  return SceneEntityCfg("robot", body_names=(body,))
+
+
+def sync_waist_proprio(cfg: ManagerBasedRlEnvCfg, enabled: bool) -> None:
+  """Add or remove waist position and velocity on the proprio group.
+
+  The 12-D scheme needs both, placed just before the last action. Locked
+  schemes omit them so the 11-D observation stays the same width. A config
+  that has not installed observations yet is left alone.
+  """
+  observations = getattr(cfg, "observations", None)
+  if not isinstance(observations, dict) or "proprio" not in observations:
+    return
+  terms = observations["proprio"].terms
+  terms.pop("waist_pos", None)
+  terms.pop("waist_vel", None)
+  if not enabled:
+    return
+  history = terms["joint_vel"].history_length if "joint_vel" in terms else 1
+  _insert_before_actions(terms, _waist_pos_term(), _waist_vel_term(history))
+
+
+def _insert_before_actions(terms: dict, waist_pos: ObservationTermCfg, waist_vel: ObservationTermCfg) -> None:
+  """Place the waist terms immediately before ``actions``, or at the end."""
+  inserted: dict[str, ObservationTermCfg] = {}
+  placed = False
+  for key, term in terms.items():
+    if key == "actions":
+      inserted["waist_pos"] = waist_pos
+      inserted["waist_vel"] = waist_vel
+      placed = True
+    inserted[key] = term
+  if not placed:
+    inserted["waist_pos"] = waist_pos
+    inserted["waist_vel"] = waist_vel
+  terms.clear()
+  terms.update(inserted)
+
+
+def _waist_pos_term() -> ObservationTermCfg:
+  """Waist angle relative to the aligned pose."""
+  return ObservationTermCfg(
+    func=finite_joint_pos_rel,
+    params={
+      "biased": False,
+      "asset_cfg": SceneEntityCfg("robot", joint_names=_WAIST_JOINT),
+    },
+  )
+
+
+def _waist_vel_term(history_length: int) -> ObservationTermCfg:
+  """Waist rate, with the same history window as the other joint velocities."""
+  return ObservationTermCfg(
+    func=finite_joint_vel_rel,
+    params={"asset_cfg": SceneEntityCfg("robot", joint_names=_WAIST_JOINT)},
+    history_length=history_length,
+  )
+
+
 def _teacher_proprio_terms(
   *,
   history_length: int,
 ) -> dict[str, ObservationTermCfg]:
-  """Command, IMU, hips, knees, rates, torques, and the last action.
+  """Command, heading error, IMU, hips, knees, rates, torques, and the last action.
 
   Joint velocity, gyro, motor torque, and the last action keep
   ``history_length`` samples, oldest first. The other terms stay one frame.
@@ -1135,6 +1273,10 @@ def _teacher_proprio_terms(
   return {
     "command": ObservationTermCfg(
       func=mdp.generated_commands,
+      params={"command_name": "twist"},
+    ),
+    "heading_sincos": ObservationTermCfg(
+      func=heading_sincos,
       params={"command_name": "twist"},
     ),
     "projected_gravity": _projected_gravity_term(),
@@ -1177,6 +1319,20 @@ def _teacher_privileged_terms() -> dict[str, ObservationTermCfg]:
   }
 
 
+def _default_terrain_scales() -> dict[str, float]:
+  """Zero scale on every teacher column until the Terrain tab raises it."""
+  return {name: TEACHER_T_POSE_REWARD_SCALE for name in _teacher_sub_terrains()}
+
+
+def _install_default_terrain_scales(cfg: ManagerBasedRlEnvCfg) -> None:
+  """Hip pose and shin level start scaled to 0 on every column."""
+  scales = _default_terrain_scales()
+  for name in ("hip_pose", "shin_level"):
+    term = cfg.rewards[name]
+    term.func = wrap_terrain_scale(term.func)
+    term.params["terrain_scale"] = dict(scales)
+
+
 def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
   """Tracking plus the COT schedule and small regularizers. No teacher match."""
   robot = SceneEntityCfg("robot")
@@ -1190,6 +1346,11 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
       func=track_yaw_rate,
       weight=TEACHER_YAW_TRACK_WEIGHT,
       params={"command_name": "twist", "std": _ANG_VEL_STD},
+    ),
+    "heading_error": RewardTermCfg(
+      func=heading_error,
+      weight=TEACHER_HEADING_WEIGHT,
+      params={"command_name": "twist", "asset_cfg": robot},
     ),
     "combined_tracking": RewardTermCfg(
       func=combined_tracking,
@@ -1218,6 +1379,14 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
         "asset_cfg": SceneEntityCfg("robot", body_names=("back_torso",)),
       },
     ),
+    "backward_pitch": RewardTermCfg(
+      func=backward_pitch,
+      weight=TEACHER_BACKWARD_PITCH_WEIGHT,
+      params={
+        "deadzone": BACKWARD_PITCH_DEADZONE,
+        "asset_cfg": SceneEntityCfg("robot", body_names=("back_torso",)),
+      },
+    ),
     "wheel_contact": RewardTermCfg(
       func=wheel_contact_fraction,
       weight=TEACHER_WHEEL_CONTACT_WEIGHT,
@@ -1235,6 +1404,10 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
     "action_rate_l2": RewardTermCfg(
       func=action_rate_l2,
       weight=TEACHER_ACTION_RATE_WEIGHT,
+    ),
+    "tumble_action_rate_l2": RewardTermCfg(
+      func=tumble_action_rate_l2,
+      weight=TEACHER_TUMBLE_ACTION_RATE_WEIGHT,
     ),
     "limb_torque_l2": RewardTermCfg(
       func=limb_torque_l2,
@@ -1276,6 +1449,7 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
         "command_name": "twist",
         "step_radii": PREDICTIVE_TUMBLE_STEP_RADII,
         "command_min": PREDICTIVE_TUMBLE_COMMAND_MIN,
+        "action_cap": PREDICTIVE_TUMBLE_ACTION_CAP,
         "sensor_name": "privileged_height_scan",
       },
     ),
@@ -1300,6 +1474,11 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
       weight=TEACHER_HIP_POSE_WEIGHT,
       params={"asset_cfg": robot},
     ),
+    "hip_inward": RewardTermCfg(
+      func=hip_inward,
+      weight=TEACHER_HIP_INWARD_WEIGHT,
+      params={"asset_cfg": robot},
+    ),
     "shin_level": RewardTermCfg(
       func=shin_level,
       weight=TEACHER_SHIN_LEVEL_WEIGHT,
@@ -1316,6 +1495,11 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
     "tumble_switch": RewardTermCfg(
       func=tumble_switch,
       weight=TEACHER_TUMBLE_SWITCH_WEIGHT,
+    ),
+    "tumble_wheel_speed": RewardTermCfg(
+      func=tumble_wheel_speed,
+      weight=TEACHER_TUMBLE_WHEEL_SPEED_WEIGHT,
+      params={"std": TUMBLE_WHEEL_SPEED_STD},
     ),
     "stand_still": RewardTermCfg(
       func=stand_still,
@@ -1345,6 +1529,7 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
     "hip_inward": MetricsTermCfg(func=hip_inward, params={"asset_cfg": robot}),
     "body_roll_l2": MetricsTermCfg(func=body_roll_l2, params={"asset_cfg": robot}),
   }
+  _install_default_terrain_scales(cfg)
 
 
 def wheel_slip_in_contact(

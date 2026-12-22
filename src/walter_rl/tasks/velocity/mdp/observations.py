@@ -8,24 +8,55 @@ from mjlab.entity import Entity
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.envs.mdp.observations import builtin_sensor, height_scan, joint_vel_rel
 from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.tasks.velocity.mdp.velocity_command import HEADING_FLAT_MIN
+from mjlab.utils.lab_api.math import quat_apply, wrap_to_pi
 
 from walter_rl.assets.motor_models import get_motor
+from walter_rl.assets.walter_fs.waist import WAIST_EFFORT_LIMIT
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
+_BODY_X: dict[tuple[str, torch.dtype], torch.Tensor] = {}
 _HIP_RATED_TORQUE_NM = get_motor("ak70_10_kv100").rated_torque_nm
 _KNEE_RATED_TORQUE_NM = get_motor("ak80_64_kv80").rated_torque_nm
 _WHEEL_RATED_TORQUE_NM = get_motor("ak10_9_v2_kv60").rated_torque_nm
 _TORQUE_SCALE_ATTR = "_motor_torque_obs_scale"
 
 
+def heading_sincos(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Sine and cosine of the error from the integrated heading.
+
+  Columns are ``(sin e, cos e)``. Aligned is ``(0, 1)``. The stored reference
+  is already the heading for this observation, because the command update
+  runs before observations are read. Near vertical, and a command with no
+  reference, return ``(0, 1)`` so a flipped yaw is not an input.
+  """
+  aligned = _aligned_heading(env)
+  ref = _stored_heading_ref(env, command_name)
+  if ref is None:
+    return aligned
+  yaw = env.scene[asset_cfg.name].data.heading_w
+  error = wrap_to_pi(yaw - ref)
+  encoded = torch.stack((torch.sin(error), torch.cos(error)), dim=-1)
+  usable = _heading_axis_usable(env, asset_cfg) & torch.isfinite(error)
+  return torch.where(usable.unsqueeze(-1), encoded, aligned)
+
+
 def finite_projected_gravity(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Projected gravity with non-finite samples replaced by zero."""
-  from mjlab.envs.mdp.observations import projected_gravity
+  """Projected gravity with non-finite samples replaced by zero.
 
-  gravity = projected_gravity(env, asset_cfg=asset_cfg)
+  A named body uses that link's frame. With no body set, the reading is the
+  root, which is the rear torso.
+  """
+  from walter_rl.tasks.velocity.mdp.rewards import _body_projected_gravity
+
+  gravity = _body_projected_gravity(env, asset_cfg)
   return torch.nan_to_num(gravity, nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -161,6 +192,49 @@ def joint_pos_sincos(
   )
 
 
+def _aligned_heading(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """``(sin, cos)`` of a zero heading error."""
+  aligned = torch.zeros(env.num_envs, 2, device=env.device)
+  aligned[:, 1] = 1.0
+  return aligned
+
+
+def _stored_heading_ref(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+) -> torch.Tensor | None:
+  """Heading reference after the command update, or None when unset."""
+  term = env.command_manager.get_term(command_name)
+  ref = getattr(term, "heading_ref", None)
+  if ref is None:
+    return None
+  return ref
+
+
+def _heading_axis_usable(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """True when body +X is far enough from vertical to define yaw."""
+  asset: Entity = env.scene[asset_cfg.name]
+  quat = asset.data.root_link_quat_w
+  body_x = _body_x_row(quat).expand(quat.shape[0], 3)
+  flat = quat_apply(quat, body_x.contiguous())[:, :2]
+  return torch.linalg.vector_norm(flat, dim=-1) >= HEADING_FLAT_MIN
+
+
+def _body_x_row(quat: torch.Tensor) -> torch.Tensor:
+  """Unit body +X, cached so the step does not copy a host vector each time."""
+  key = (str(quat.device), quat.dtype)
+  cached = _BODY_X.get(key)
+  if cached is not None:
+    return cached
+  cached = torch.zeros(3, device=quat.device, dtype=quat.dtype)
+  cached[0] = 1.0
+  _BODY_X[key] = cached
+  return cached
+
+
 def _joint_index(asset_cfg: SceneEntityCfg, device: torch.device) -> torch.Tensor | slice:
   """Joint ids as a device index. A Python list index copies through the host."""
   ids = asset_cfg.joint_ids
@@ -180,8 +254,9 @@ def motor_torques(
 ) -> torch.Tensor:
   """Actuator forces scaled by each motor's rated torque.
 
-  ``actuator_force`` is one scalar per hip, knee, and wheel. Dividing by
-  the CubeMars rated torque keeps the observation near ``[-1, 1]``.
+  ``actuator_force`` is one scalar per hip, knee, and wheel. The 12-D
+  scheme adds the waist. Dividing by the CubeMars rated torque, or by the
+  waist effort limit, keeps the observation near ``[-1, 1]``.
   """
   asset: Entity = env.scene[asset_cfg.name]
   force = asset.data.actuator_force
@@ -210,6 +285,8 @@ def _rated_torque_for_actuator(name: str) -> float:
   Wheel motors are named after the axle joint (``fr_axle1``), not ``wheel``.
   """
   lowered = name.lower()
+  if lowered == "waist":
+    return WAIST_EFFORT_LIMIT
   if "wheel" in lowered or "axle" in lowered:
     return _WHEEL_RATED_TORQUE_NM
   if "knee" in lowered or "shin" in lowered:

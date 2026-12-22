@@ -2,14 +2,15 @@
 
 Phase A is iterations ``[0, 300)``: the cost-of-transport weight is 0 and
 terrain columns stay locked. Phase B is ``[300, 1500)``: the weight ramps
-from 0 at iteration 300 to ``COT_MID`` (0.1) at iteration 1500, and columns
-unlock at 300. Phase C is ``[1500, 3000)``: the weight ramps from 0.1 to
-``COT_FINAL`` (0.25). Phase D is iteration 3000 onward: the weight holds
-at 0.25.
+from 0 at iteration 300 to ``COT_MID`` (−0.1) at iteration 1500, and columns
+unlock at 300. Phase C is ``[1500, 3000)``: the weight ramps from −0.1 to
+``COT_FINAL`` (−0.25). Phase D is iteration 3000 onward: the weight holds
+at −0.25.
 
-Iteration 300 is the first step of phase B, so the ramp value there is 0.
-Iteration 1500 is the first step of phase C, so the weight is 0.1.
-Iteration 3000 is the first step of phase D, so the weight is 0.25.
+The reward returns a positive cost, so these negative weights are the
+penalty. Iteration 300 is the first step of phase B, so the ramp value
+there is 0. Iteration 1500 is the first step of phase C, so the weight is
+−0.1. Iteration 3000 is the first step of phase D, so the weight is −0.25.
 """
 
 from __future__ import annotations
@@ -23,8 +24,8 @@ PHASE_A_END = 300
 DEFAULT_SPEED_BUMP_UNLOCK = PHASE_A_END
 PHASE_B_END = 1500
 PHASE_C_END = 3000
-COT_MID = 0.1
-COT_FINAL = 0.25
+COT_MID = -0.1
+COT_FINAL = -0.25
 # Hold 0 through phase A, then ramp. The last knot is held forever.
 DEFAULT_KNOTS = (
   (0, 0.0),
@@ -66,10 +67,10 @@ def cot_weight(
   iteration: int,
   knots: Sequence[Sequence[float]] | None = None,
 ) -> float:
-  """Non-negative cost-of-transport weight for this learning iteration.
+  """Cost-of-transport weight for this learning iteration.
 
-  The reward already returns the negative cost, so this weight stays
-  non-negative and the product is a penalty. See :func:`knot_value`.
+  The reward returns a positive cost, so a negative weight is the penalty.
+  See :func:`knot_value`.
   """
   return knot_value(iteration, knots)
 
@@ -83,12 +84,12 @@ def knot_value(
   With ``knots`` omitted, the built-in cost-of-transport ramp is:
 
   - iteration < 300: ``0``
-  - 300 <= iteration < 1500: linear ``0`` to ``COT_MID`` (0.1)
-  - 1500 <= iteration < 3000: linear ``0.1`` to ``COT_FINAL`` (0.25)
-  - iteration >= 3000: ``0.25``
+  - 300 <= iteration < 1500: linear ``0`` to ``COT_MID`` (−0.1)
+  - 1500 <= iteration < 3000: linear ``−0.1`` to ``COT_FINAL`` (−0.25)
+  - iteration >= 3000: ``−0.25``
 
   Iteration 300 is the start of the phase-B ramp, so the weight is 0.
-  Iteration 1500 is 0.1. Iteration 3000 is 0.25.
+  Iteration 1500 is −0.1. Iteration 3000 is −0.25.
 
   ``knots`` is a list of ``(iteration, value)`` points. The value is the
   first point up through that iteration, linear between points, and the

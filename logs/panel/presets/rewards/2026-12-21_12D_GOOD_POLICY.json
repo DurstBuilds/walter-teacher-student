@@ -1,0 +1,97 @@
+{
+  "track_linear_velocity": {
+    "weight": 3.0,
+    "std": 0.3
+  },
+  "track_angular_velocity": {
+    "weight": 2.0,
+    "std": 0.4
+  },
+  "combined_tracking": {
+    "weight": 8.0,
+    "lin_std": 0.3,
+    "ang_std": 0.3
+  },
+  "nominal_ride_height": {
+    "weight": 0.5,
+    "std": 0.08,
+    "target_height": 0.29
+  },
+  "wheel_contact": {
+    "weight": 0.0
+  },
+  "climb_progress": {
+    "weight": 5.0,
+    "speed": 0.15,
+    "min_height": 0.08
+  },
+  "predictive_tumble": {
+    "weight": 5.0,
+    "action_cap": 1.0,
+    "step_radii": 0.7
+  },
+  "cost_of_transport": {
+    "weight": 0.0
+  },
+  "heading_error": {
+    "weight": -2.0
+  },
+  "upright": {
+    "weight": -5.0
+  },
+  "backward_pitch": {
+    "weight": -20.0,
+    "deadzone": 0.42
+  },
+  "wheel_wheel_collision": {
+    "weight": -10.0
+  },
+  "action_rate_l2": {
+    "weight": -0.2
+  },
+  "tumble_action_rate_l2": {
+    "weight": -0.05
+  },
+  "limb_torque_l2": {
+    "weight": -0.001
+  },
+  "body_ang_vel_xy_l2": {
+    "weight": -0.2
+  },
+  "torso_contact": {
+    "weight": -1.5,
+    "force_ref": 30.0
+  },
+  "wheel_slip": {
+    "weight": 0.0
+  },
+  "body_roll_l2": {
+    "weight": -8.0
+  },
+  "hip_pose": {
+    "weight": -0.5
+  },
+  "hip_inward": {
+    "weight": -10.0
+  },
+  "shin_level": {
+    "weight": -2.0
+  },
+  "flat_tumble": {
+    "weight": -0.5,
+    "min_height": 0.08
+  },
+  "tumble_switch": {
+    "weight": -0.25
+  },
+  "tumble_wheel_speed": {
+    "weight": -1.0,
+    "std": 0.5
+  },
+  "stand_still": {
+    "weight": -5.0
+  },
+  "stuck": {
+    "weight": -0.5
+  }
+}

@@ -1632,6 +1632,7 @@ dependencies = [
     { name = "rsl-rl-lib" },
     { name = "tensorboard" },
     { name = "tensordict" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -1640,6 +1641,7 @@ requires-dist = [
     { name = "rsl-rl-lib", specifier = "==5.4.2" },
     { name = "tensorboard", specifier = ">=2.20.0" },
     { name = "tensordict" },
+    { name = "websockets", specifier = ">=13" },
 ]
 
 [[package]]

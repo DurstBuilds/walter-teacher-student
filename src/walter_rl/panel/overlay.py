@@ -21,14 +21,35 @@ from mjlab.sensor import GridPatternCfg
 from mjlab.terrains.config import box_random_grid
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 
-from walter_rl.assets.walter_fs.waist import HIP_SERVO_DAMPING, HIP_SERVO_STIFFNESS
+from walter_rl.assets.walter_fs.waist import (
+  HIP_SERVO_DAMPING,
+  HIP_SERVO_STIFFNESS,
+  WAIST_POSITION_GAIN,
+  WAIST_VELOCITY_GAIN,
+  is_waist_actuator,
+  write_waist_servo,
+)
 from walter_rl.assets.walter_fs.walter_constants import (
   HIP_ACTION_SCALE,
   KNEE_POSE_STIFFNESS,
+  KNEE_TUMBLE_THRESHOLD,
   KNEE_VELOCITY_ACTION_SCALE,
   KNEE_VELOCITY_GAIN,
   RIDE_HEIGHT_MAX,
   WHEEL_ACTION_SCALE,
+)
+from walter_rl.rl.action_noise import (
+  INIT_STD_HIP,
+  INIT_STD_KNEE,
+  INIT_STD_TUMBLE,
+  INIT_STD_WAIST,
+  INIT_STD_WHEEL,
+  STD_FLOOR_HIP,
+  STD_FLOOR_KNEE,
+  STD_FLOOR_TUMBLE,
+  STD_FLOOR_WAIST,
+  STD_FLOOR_WHEEL,
+  distribution_stds,
 )
 from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
@@ -43,7 +64,6 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _COMMAND_DELAY_LAGS,
   _CUBE_FIELD_HEIGHT_SCALE,
   _CUBE_FIELD_WIDTH_M,
-  _FRONT_FACE_X,
   _ANG_VEL_STD,
   _LIN_VEL_STD,
   _ROUGH_TRAIN_STAIR_HEIGHT,
@@ -54,17 +74,19 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _TEACHER_MASS_SCALE,
   _TEACHER_ROWS,
   _TEACHER_SCAN_LENGTH,
-  _TEACHER_SCAN_LOOKAHEAD_M,
+  _TEACHER_SCAN_OFFSET,
   _TEACHER_SCAN_RESOLUTION,
   _TEACHER_SCAN_WIDTH,
   _TEACHER_TILE_SIZE,
   _TRAIN_ANG_VEL_Z,
   _TRAIN_LIN_VEL_X,
+  _ANGULAR_VELOCITY_COMMAND_CEILING_RAD_S,
   _VELOCITY_COMMAND_CEILING_M_S,
   _TRAIN_STANDING_PROB,
   _TRAIN_STANDING_YAW_FRACTION,
-  _WAIST_FROM_ROOT_X,
+  _COMMAND_RESAMPLE_S,
   TEACHER_ACTION_RATE_WEIGHT,
+  TEACHER_BACKWARD_PITCH_WEIGHT,
   TEACHER_BODY_ROLL_WEIGHT,
   TEACHER_BUMP_HEIGHT_R,
   TEACHER_CLIMB_PROGRESS_WEIGHT,
@@ -72,28 +94,39 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   TEACHER_COT_WEIGHT,
   TEACHER_FLAT_TUMBLE_WEIGHT,
   TEACHER_FORWARD_TRACK_WEIGHT,
+  TEACHER_HEADING_WEIGHT,
+  TEACHER_HIP_INWARD_WEIGHT,
   TEACHER_HIP_POSE_WEIGHT,
   TEACHER_LIMB_TORQUE_WEIGHT,
   TEACHER_PREDICTIVE_TUMBLE_WEIGHT,
   TEACHER_RIDE_HEIGHT_WEIGHT,
   TEACHER_ROLL_PITCH_WEIGHT,
   TEACHER_SHIN_LEVEL_WEIGHT,
+  TEACHER_T_POSE_REWARD_SCALE,
   TEACHER_SLIP_WEIGHT,
   TEACHER_STAND_STILL_WEIGHT,
   TEACHER_STUCK_WEIGHT,
-  TEACHER_TUMBLE_SWITCH_WEIGHT,
   TEACHER_TORSO_CONTACT_FORCE_REF_N,
   TEACHER_TORSO_CONTACT_WEIGHT,
+  TEACHER_TUMBLE_ACTION_RATE_WEIGHT,
+  TEACHER_TUMBLE_SWITCH_WEIGHT,
+  TEACHER_TUMBLE_WHEEL_SPEED_WEIGHT,
   TEACHER_UPRIGHT_WEIGHT,
   TEACHER_WHEEL_COLLISION_WEIGHT,
   TEACHER_WHEEL_CONTACT_WEIGHT,
+  TEACHER_WAVE_SCALE_M,
   TEACHER_YAW_TRACK_WEIGHT,
 )
 from walter_rl.tasks.velocity.mdp import finite_joint_pos_rel
 from walter_rl.tasks.velocity.mdp.rewards import (
+  BACKWARD_PITCH_DEADZONE,
+  unwrap_terrain_scale,
+  wrap_terrain_scale,
   CLIMB_PROGRESS_MIN_HEIGHT,
   CLIMB_PROGRESS_SPEED,
+  PREDICTIVE_TUMBLE_ACTION_CAP,
   PREDICTIVE_TUMBLE_STEP_RADII,
+  TUMBLE_WHEEL_SPEED_STD,
 )
 from walter_rl.tasks.velocity.mdp.teacher_schedule import (
   DEFAULT_KNOTS,
@@ -139,6 +172,8 @@ _REWARD_PARAM_KEYS = (
   "speed",
   "min_height",
   "step_radii",
+  "action_cap",
+  "deadzone",
 )
 
 _PPO = privileged_teacher_ppo_runner_cfg(max_iterations=1)
@@ -176,6 +211,7 @@ _MISSING = object()
 _RIDE_STD = 0.05
 # Reward weights step by a thousandth. Motor torque stays finer: it lives near 1e-4.
 _WEIGHT_STEP = 0.001
+_REWARD_WEIGHT_LIMIT = 50.0
 _WAVE_AMPLITUDE = (0.0, 0.12)
 _EPISODE_LENGTH_S = 20.0
 _PUSH = {
@@ -235,6 +271,7 @@ class _Term:
 
 _TERMS = (
   _Term("command", "Twist command", "proprio"),
+  _Term("heading_sincos", "Heading sin cos", "proprio"),
   _Term("projected_gravity", "Projected gravity", "proprio"),
   _Term("base_ang_vel", "IMU gyro", "proprio", history_s=_TEACHER_HISTORY_S),
   _Term("hip_pos", "Hip position", "proprio"),
@@ -287,6 +324,7 @@ def parse_overlay(payload: dict) -> dict:
   if not isinstance(payload, dict):
     raise OverlayError("Training config must be a JSON object.")
   payload = _migrate_legacy_curriculum(payload)
+  payload = _migrate_t_pose_scales(payload)
   values = default_overlay()
   for field in FIELDS:
     if not field.path or field.kind == "note":
@@ -313,6 +351,7 @@ def panel_schema() -> dict:
     }
     if field.term:
       item["term"] = field.term
+    if field.role:
       item["role"] = field.role
     if field.kind != "note":
       item["default"] = _copy(field.default)
@@ -336,7 +375,17 @@ def panel_schema() -> dict:
     "tabs": [{"id": tab_id, "label": label} for tab_id, label in _TABS],
     "fields": fields,
     "ramp_targets": list(ramp_targets()),
+    "reward_scale_targets": list(reward_scale_targets()),
   }
+
+
+def reward_scale_targets() -> tuple[dict, ...]:
+  """Reward weights that can take a per-terrain scale."""
+  return tuple(
+    {"id": field.path[1], "label": field.label}
+    for field in FIELDS
+    if field.path[:1] == ("rewards",) and len(field.path) == 3 and field.path[2] == "weight"
+  )
 
 
 def ramp_targets() -> tuple[dict, ...]:
@@ -365,6 +414,30 @@ def apply_env(cfg, overlay: dict) -> None:
   _apply_simulation(cfg, overlay["simulation"])
   _apply_actuators(cfg, overlay)
   _apply_observations(cfg, overlay)
+
+
+def apply_playback_commands(cfg, overlay: dict) -> None:
+  """Write the armed Simulation command sampler onto a play scene.
+
+  Forward speed, yaw rate, the resample window, and the standing, heading,
+  and forward mixes come from the panel. Episode length, control rate, and
+  action scales stay on the play config. A scene that freezes one command,
+  including the course lane, keeps that pin.
+  """
+  if _command_is_pinned(cfg):
+    return
+  _apply_commands(cfg, overlay["simulation"])
+
+
+def _command_is_pinned(cfg) -> bool:
+  """True when the scene holds one command instead of resampling.
+
+  The course lane draws once and keeps 1 m/s. Its resample window starts
+  at 1e6 seconds. Training resamples every 10 to 15 seconds, so this stays false
+  on every other play scene.
+  """
+  start, _end = cfg.commands["twist"].resampling_time_range
+  return float(start) >= 1.0e6
 
 
 def apply_playback_terrain(cfg, overlay: dict) -> None:
@@ -433,10 +506,25 @@ def apply_playback_rewards(cfg, overlay: dict) -> None:
   _apply_reward_ramps(cfg, ramps, iteration=0)
 
 
+def apply_debug_terrain(cfg, overlay: dict) -> None:
+  """Write the armed teacher terrain onto the debug scene.
+
+  Columns, tile size, and the stair range match training, and every
+  difficulty row stays. The easiest inverse-stair riser is the low end of
+  that range. A scene without the teacher grid is left as built.
+  """
+  terrain = getattr(cfg.scene, "terrain", None)
+  generator = None if terrain is None else terrain.terrain_generator
+  if generator is None or "speed_bump_round" not in generator.sub_terrains:
+    return
+  _apply_terrain(cfg, overlay["terrain"])
+
+
 def apply_debug_servos(cfg, overlay: dict) -> None:
   """Write the armed action space, servo gains, action scales, and control rate.
 
-  Command delay is cleared. Terrain and reset randomization stay as built.
+  Command delay is cleared. Reset randomization stays as built. Terrain is
+  applied by :func:`apply_debug_terrain`.
   """
   sim = overlay["simulation"]
   install_action_space(cfg, str(sim["action_space"]))
@@ -469,8 +557,34 @@ def apply_ppo(agent_cfg: dict, overlay: dict) -> None:
   agent_cfg["critic"]["hidden_dims"] = [int(value) for value in hyper["critic_hidden"]]
   agent_cfg["actor"]["encoder_hidden_dims"] = [int(value) for value in hyper["encoder_hidden"]]
   agent_cfg["actor"]["latent_dim"] = int(hyper["latent_dim"])
-  agent_cfg["actor"]["distribution_cfg"]["init_std"] = float(hyper["init_std"])
+  _apply_action_std(agent_cfg, overlay)
   _apply_privileged_actor(agent_cfg, overlay["observations"]["privileged_actor"])
+
+
+def _apply_action_std(agent_cfg: dict, overlay: dict) -> None:
+  """Write per-channel initial stds and floors onto the actor.
+
+  The Hyperparams numbers expand with the selected action space. A scheme
+  with no tumble or waist channel drops that pair. These values are read
+  when the actor is built and are not curriculum ramps.
+  """
+  hyper = overlay["hyperparams"]
+  init_std, std_min = distribution_stds(
+    str(overlay["simulation"]["action_space"]),
+    float(hyper["init_std_hip"]),
+    float(hyper["init_std_knee"]),
+    float(hyper["init_std_tumble"]),
+    float(hyper["init_std_waist"]),
+    float(hyper["init_std_wheel"]),
+    floor_hip=float(hyper["std_floor_hip"]),
+    floor_knee=float(hyper["std_floor_knee"]),
+    floor_tumble=float(hyper["std_floor_tumble"]),
+    floor_waist=float(hyper["std_floor_waist"]),
+    floor_wheel=float(hyper["std_floor_wheel"]),
+  )
+  distribution = agent_cfg["actor"]["distribution_cfg"]
+  distribution["init_std"] = init_std
+  distribution["std_min"] = std_min
 
 
 def apply_hyperparam_ramps(runner, overlay: dict, iteration: int) -> None:
@@ -566,27 +680,55 @@ def write_run_overlay(log_dir: Path, overlay: dict) -> None:
 def overlay_for_checkpoint(checkpoint: Path) -> dict | None:
   """Return the overlay this checkpoint was trained with, if one was saved.
 
-  A full ``overlay.json`` wins. Older panel runs saved only the shape
-  fingerprint, which is enough to rebuild the actor inputs.
+  A full ``overlay.json`` wins for reward and simulation settings. The
+  layout file still decides which observation terms exist, so a term added
+  later does not widen an older actor. A run that saved only the fingerprint
+  rebuilds the actor inputs from that file.
   """
   folder = checkpoint.parent
+  layout = _read_layout(folder)
   full = folder / _OVERLAY_NAME
   if full.is_file():
-    return load_overlay(full)
-  layout_path = folder / _LAYOUT_NAME
-  if not layout_path.is_file():
+    overlay = load_overlay(full)
+    if layout is not None:
+      _keep_trained_observations(overlay, layout)
+    return overlay
+  if layout is None:
     return None
-  payload = _read_json(layout_path, "Could not read the checkpoint layout.")
+  return _overlay_from_layout(layout)
+
+
+def _read_layout(folder: Path) -> dict | None:
+  """Load ``layout.json``, or None when the run did not save one."""
+  path = folder / _LAYOUT_NAME
+  if not path.is_file():
+    return None
+  payload = _read_json(path, "Could not read the checkpoint layout.")
   if not isinstance(payload, dict):
     return None
-  return _overlay_from_layout(payload)
+  return payload
+
+
+def _keep_trained_observations(overlay: dict, layout: dict) -> None:
+  """Turn off observation terms that this checkpoint's layout does not list."""
+  saved = layout.get("terms")
+  if not isinstance(saved, list):
+    return
+  listed = {
+    item["id"]
+    for item in saved
+    if isinstance(item, dict) and "id" in item
+  }
+  for term in _TERMS:
+    overlay["observations"]["terms"][term.id]["enabled"] = term.id in listed
 
 
 def apply_policy_shape(cfg, overlay: dict) -> None:
   """Match the actor to ``overlay``. Rewards and terrain stay as built.
 
   Installs that checkpoint's action space, its hip, knee, and wheel scales,
-  and the knee servo before observations are rebuilt. Playback clears the
+  the knee tumble threshold, and the knee servo before observations are
+  rebuilt. Playback clears the
   curriculum, so the control rate and the observation vector are the other
   inputs this sets. The armed panel does not override a checkpoint's scheme.
   """
@@ -599,6 +741,7 @@ def apply_policy_shape(cfg, overlay: dict) -> None:
     knee_stiffness(str(sim["action_space"]), float(sim["knee_position_gain"])),
     float(sim["knee_velocity_gain"]),
   )
+  write_waist_servo(cfg, float(sim["waist_stiffness"]), float(sim["waist_damping"]))
   _apply_observations(cfg, overlay)
 
 
@@ -673,8 +816,9 @@ def read_launch(root: Path) -> dict:
 
 
 def write_launch(root: Path, body: dict) -> dict:
-  """Remember the robots, updates, processor, and run suffix from a start."""
-  launch = _coerce_launch(body)
+  """Remember the robots, updates, processor, and typed run suffix."""
+  launch = read_launch(root)
+  _overlay_launch(launch, body)
   path = root / _PANEL_DIR / _LAUNCH_NAME
   path.parent.mkdir(parents=True, exist_ok=True)
   path.write_text(json.dumps(launch, indent=2) + "\n")
@@ -838,7 +982,7 @@ def _apply_rewards(cfg, rewards: dict) -> None:
       term.weight = float(spec["weight"])
     for key in (
       "std", "lin_std", "ang_std", "target_height", "force_ref",
-      "speed", "min_height", "step_radii",
+      "speed", "min_height", "step_radii", "action_cap", "deadzone",
     ):
       if key in spec:
         term.params[key] = float(spec[key])
@@ -907,6 +1051,33 @@ def _hyper_value(hyper: dict, scheduled: dict, key: str) -> float:
   if ramp is None:
     return hyper[key]
   return knot_value(0, ramp["knots"])
+
+
+def _migrate_t_pose_scales(payload: dict) -> dict:
+  """Turn an old shared T-pose scale into hip-pose and shin-level scales."""
+  terrain = payload.get("terrain")
+  if not isinstance(terrain, dict) or "reward_scales" in terrain:
+    return payload
+  scales = terrain.get("t_pose_reward_scale")
+  if not isinstance(scales, dict):
+    return payload
+  migrated = dict(payload)
+  copied = dict(terrain)
+  copied["reward_scales"] = [
+    {"reward": "hip_pose", "scales": dict(scales)},
+    {"reward": "shin_level", "scales": dict(scales)},
+  ]
+  migrated["terrain"] = copied
+  return migrated
+
+
+def _default_reward_scales() -> list[dict]:
+  """Hip pose and shin level start at scale 0 on every column."""
+  scales = {name: TEACHER_T_POSE_REWARD_SCALE for name, _label in _COLUMNS}
+  return [
+    {"reward": "hip_pose", "scales": dict(scales)},
+    {"reward": "shin_level", "scales": dict(scales)},
+  ]
 
 
 def _migrate_legacy_curriculum(payload: dict) -> dict:
@@ -985,13 +1156,36 @@ def _apply_terrain(cfg, terrain: dict) -> None:
   generator.size = (float(terrain["tile_x"]), float(terrain["tile_y"]))
   _retune_columns(kept, terrain)
   _apply_velocity_ceilings(cfg, terrain, kept)
+  _apply_reward_scales(cfg, terrain, kept)
+
+
+def _apply_reward_scales(cfg, terrain: dict, kept: dict) -> None:
+  """Wrap each listed reward and write that reward's column scales."""
+  listed = {
+    str(item["reward"]): item["scales"]
+    for item in terrain["reward_scales"]
+  }
+  for name, term in cfg.rewards.items():
+    scales = listed.get(name)
+    if scales is None:
+      term.func = unwrap_terrain_scale(term.func)
+      term.params.pop("terrain_scale", None)
+      continue
+    term.func = wrap_terrain_scale(term.func)
+    term.params["terrain_scale"] = {
+      column: float(scales.get(column, 0.0)) for column in kept
+    }
 
 
 def _apply_velocity_ceilings(cfg, terrain: dict, kept: dict) -> None:
-  """Write each remaining column's forward-speed ceiling onto the twist command."""
+  """Write each remaining column's forward and yaw ceilings onto the twist command."""
   ceilings = terrain["velocity_ceiling"]
   cfg.commands["twist"].lin_vel_x_ceiling = {
     name: float(ceilings[name]) for name in kept if name in ceilings
+  }
+  yaw = terrain["angular_velocity_ceiling"]
+  cfg.commands["twist"].ang_vel_z_ceiling = {
+    name: float(yaw[name]) for name in kept if name in yaw
   }
 
 
@@ -1002,7 +1196,11 @@ def _retune_columns(subs: dict, terrain: dict) -> None:
     if name in subs:
       subs[name] = replace(subs[name], height_radii=radii)
   if "wave" in subs:
-    subs["wave"] = replace(subs["wave"], amplitude_range=_pair(terrain["wave_amplitude"]))
+    subs["wave"] = replace(
+      subs["wave"],
+      amplitude_range=_pair(terrain["wave_amplitude"]),
+      wavelength=float(terrain["wave_scale"]),
+    )
   stairs = _pair(terrain["stair_height"])
   for name in ("pyramid_stairs", "pyramid_stairs_inv"):
     if name in subs:
@@ -1029,28 +1227,52 @@ def _retune_columns(subs: dict, terrain: dict) -> None:
 
 def _apply_simulation(cfg, sim: dict) -> None:
   """Command bounds, episode length, control rate, and action scales."""
-  twist = cfg.commands["twist"]
-  twist.ranges.lin_vel_x = _pair(sim["lin_vel_x"])
-  twist.ranges.ang_vel_z = _pair(sim["ang_vel_z"])
-  twist.rel_standing_envs = float(sim["standing_fraction"])
-  twist.standing_yaw_fraction = float(sim["standing_yaw_fraction"])
-  twist.rel_heading_envs = float(sim["heading_fraction"])
-  twist.rel_forward_envs = float(sim["forward_fraction"])
+  _apply_commands(cfg, sim)
   cfg.episode_length_s = float(sim["episode_length_s"])
   _apply_control_rate(cfg, int(sim["control_hz"]))
   install_action_space(cfg, str(sim["action_space"]))
   _apply_action_scales(cfg, sim)
 
 
+def _apply_commands(cfg, sim: dict) -> None:
+  """Forward and yaw ranges, the resample window, and the command mixes."""
+  twist = cfg.commands["twist"]
+  twist.ranges.lin_vel_x = _pair(sim["lin_vel_x"])
+  twist.ranges.ang_vel_z = _pair(sim["ang_vel_z"])
+  twist.resampling_time_range = _pair(sim["command_interval"])
+  twist.rel_standing_envs = float(sim["standing_fraction"])
+  twist.standing_yaw_fraction = float(sim["standing_yaw_fraction"])
+  twist.rel_heading_envs = float(sim["heading_fraction"])
+  twist.rel_forward_envs = float(sim["forward_fraction"])
+
+
 def _apply_action_scales(cfg, sim: dict) -> None:
-  """Hip scale on ``hip_pos``, wheel scale on ``wheel_vel``, knee scale on the live term.
+  """Hip, wheel, and knee scales, plus the tumble threshold when that term exists.
 
   The knee scale is the tumble excess when ``knee_tumble`` exists, and the
-  per-knee velocity command otherwise.
+  per-knee velocity command otherwise. The 10-D controller has no tumble
+  term, so its threshold is unused.
   """
   cfg.actions["hip_pos"].scale = float(sim["hip_action_scale"])
   _apply_knee_scale(cfg, float(sim["knee_action_scale"]))
   cfg.actions["wheel_vel"].scale = float(sim["wheel_action_scale"])
+  _apply_knee_tumble_threshold(cfg, float(sim["knee_tumble_threshold"]))
+
+
+def _apply_knee_tumble_threshold(cfg, threshold: float) -> None:
+  """Write the spin threshold onto ``knee_tumble``.
+
+  Hysteresis is an unused leftover that must stay below the threshold.
+  A threshold at or under the stored hysteresis drops hysteresis to 0.
+  """
+  if "knee_tumble" not in cfg.actions:
+    return
+  if threshold <= 0.0:
+    raise OverlayError("Knee tumble threshold must be positive.")
+  term = cfg.actions["knee_tumble"]
+  term.threshold = threshold
+  if float(term.hysteresis) >= threshold:
+    term.hysteresis = 0.0
 
 
 def _apply_knee_scale(cfg, scale: float) -> None:
@@ -1097,6 +1319,9 @@ def _apply_actuators(cfg, overlay: dict) -> None:
         str(sim["action_space"]), float(sim["knee_position_gain"])
       )
       changes["damping"] = float(sim["knee_velocity_gain"])
+    if is_waist_actuator(actuator):
+      changes["stiffness"] = float(sim["waist_stiffness"])
+      changes["damping"] = float(sim["waist_damping"])
     updated.append(replace(actuator, **changes))
   robot.articulation.actuators = tuple(updated)
 
@@ -1130,6 +1355,11 @@ def _apply_observation_group(cfg, overlay: dict, group_name: str, noisy: bool) -
       terms[term.id].history_length = history
     if noisy and term.noise is not None:
       terms[term.id].noise = _noise(float(entry["noise"]))
+  if group_name == "proprio" and "waist_vel" in terms:
+    entry = overlay["observations"]["terms"]["joint_vel"]
+    terms["waist_vel"].history_length = _history_length(
+      float(entry.get("history_s", 0.0)), step_dt
+    )
   if not terms:
     label = "Privileged" if kind == "privileged" else "Proprio"
     raise OverlayError(f"{label} needs at least one observation.")
@@ -1138,18 +1368,17 @@ def _apply_observation_group(cfg, overlay: dict, group_name: str, noisy: bool) -
 def apply_privileged_scan(cfg, overlay: dict) -> None:
   """Point the privileged height scan at the armed length, width, and resolution.
 
-  The front edge stays 0.5 m past the nose, so a longer scan reaches farther
-  behind the robot. Training and the debug-actions viewer both call this.
-  Rays are drawn only while the height-scan observation is on.
+  The grid center stays on the front body for every length, so a longer scan
+  reaches farther ahead and behind. Training and the debug-actions viewer
+  both call this. Rays are drawn only while the height-scan observation is on.
   """
   obs = overlay["observations"]
   length = float(obs["scan_length"])
-  front_x = _WAIST_FROM_ROOT_X + _FRONT_FACE_X + _TEACHER_SCAN_LOOKAHEAD_M
   sensor = _height_scan(cfg)
   sensor.pattern = GridPatternCfg(
     size=(length, float(obs["scan_width"])),
     resolution=float(obs["scan_resolution"]),
-    offset=(front_x - length / 2.0, 0.0),
+    offset=_TEACHER_SCAN_OFFSET,
   )
   drawn = bool(obs["terms"]["height_scan"]["enabled"])
   sensor.debug_vis = drawn
@@ -1254,6 +1483,8 @@ def _validate(field: Field, value: object):
     return _as_knots(value, field)
   if field.kind == "param_ramps":
     return _as_param_ramps(value, field)
+  if field.kind == "reward_scales":
+    return _as_reward_scales(value, field)
   if field.kind == "float_list":
     return _as_number_list(value, field, whole=False)
   if field.kind == "int_list":
@@ -1354,6 +1585,35 @@ def _as_param_ramps(value: object, field: Field) -> list[dict]:
     )
     ramps.append({"target": target, "knots": _as_knots(item.get("knots"), knot_field)})
   return ramps
+
+
+def _as_reward_scales(value: object, field: Field) -> list[dict]:
+  """Zero or more unique rewards, each with a scale on every terrain column."""
+  if not isinstance(value, list) or len(value) > len(reward_scale_targets()):
+    raise OverlayError("The terrain reward scales list is too long.")
+  allowed = {item["id"] for item in reward_scale_targets()}
+  columns = {name for name, _label in _COLUMNS}
+  seen: set[str] = set()
+  scales: list[dict] = []
+  for item in value:
+    if not isinstance(item, dict):
+      raise OverlayError("Each terrain reward scale needs a reward and column values.")
+    reward = item.get("reward")
+    if not isinstance(reward, str) or reward not in allowed:
+      raise OverlayError("Choose a reward from the terrain scale list.")
+    if reward in seen:
+      raise OverlayError(f"{reward} is already scaled by terrain.")
+    seen.add(reward)
+    raw = item.get("scales")
+    if not isinstance(raw, dict):
+      raise OverlayError(f"{reward} needs a scale on each terrain column.")
+    written = {}
+    for column in columns:
+      number = _finite(raw.get(column, 0.0), field.label)
+      _bounds(number, field.label, field.low, field.high)
+      written[column] = number
+    scales.append({"reward": reward, "scales": written})
+  return scales
 
 
 def _as_number_list(value: object, field: Field, whole: bool) -> list:
@@ -1544,19 +1804,23 @@ def _default_launch() -> dict:
 def _coerce_launch(payload: dict) -> dict:
   """Keep only launch fields that are in range."""
   launch = _default_launch()
+  _overlay_launch(launch, payload)
+  return launch
+
+
+def _overlay_launch(launch: dict, payload: dict) -> None:
+  """Copy in-range launch fields from ``payload`` onto ``launch``."""
   envs = payload.get("num_envs")
   updates = payload.get("max_iterations")
   device = payload.get("device")
-  run_name = payload.get("run_name", "")
   if isinstance(envs, int) and not isinstance(envs, bool) and 1 <= envs <= 16384:
     launch["num_envs"] = envs
   if isinstance(updates, int) and not isinstance(updates, bool) and 1 <= updates <= 100_000:
     launch["max_iterations"] = updates
   if device in _LAUNCH_DEVICES:
     launch["device"] = device
-  if isinstance(run_name, str):
-    launch["run_name"] = run_name.strip()
-  return launch
+  if "run_name" in payload and isinstance(payload.get("run_name"), str):
+    launch["run_name"] = payload["run_name"].strip()
 
 
 def _round(value: float) -> float:
@@ -1612,38 +1876,47 @@ def _choice(path, tab, group, label, default, options, hint=""):
 def _reward_fields() -> list[Field]:
   """Weights and the kernels already attached to those reward terms."""
   rows = (
-    ("track_linear_velocity", "weight", "Reward weights", "Forward tracking", TEACHER_FORWARD_TRACK_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("track_linear_velocity", "weight", "Reward weights", "Forward tracking", TEACHER_FORWARD_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("track_linear_velocity", "std", "Reward weights", "Forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
-    ("track_angular_velocity", "weight", "Reward weights", "Yaw tracking", TEACHER_YAW_TRACK_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("track_angular_velocity", "weight", "Reward weights", "Yaw tracking", TEACHER_YAW_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("track_angular_velocity", "std", "Reward weights", "Yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
-    ("combined_tracking", "weight", "Reward weights", "Combined tracking", TEACHER_COMBINED_TRACK_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("combined_tracking", "weight", "Reward weights", "Combined tracking", TEACHER_COMBINED_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("combined_tracking", "lin_std", "Reward weights", "Combined forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
     ("combined_tracking", "ang_std", "Reward weights", "Combined yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
-    ("nominal_ride_height", "weight", "Reward weights", "Ride height", TEACHER_RIDE_HEIGHT_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("nominal_ride_height", "weight", "Reward weights", "Ride height", TEACHER_RIDE_HEIGHT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("nominal_ride_height", "std", "Reward weights", "Height width", _RIDE_STD, 0.01, 0.01, 5),
     ("nominal_ride_height", "target_height", "Reward weights", "Target height", RIDE_HEIGHT_MAX, 0.01, 0.05, 1.5),
-    ("wheel_contact", "weight", "Reward weights", "Wheel contact", TEACHER_WHEEL_CONTACT_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("climb_progress", "weight", "Reward weights", "Climb progress", TEACHER_CLIMB_PROGRESS_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("wheel_contact", "weight", "Reward weights", "Wheel contact", TEACHER_WHEEL_CONTACT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("climb_progress", "weight", "Reward weights", "Climb progress", TEACHER_CLIMB_PROGRESS_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("climb_progress", "speed", "Reward weights", "Climb progress speed", CLIMB_PROGRESS_SPEED, 0.05, 0.05, 3),
     ("climb_progress", "min_height", "Reward weights", "Climb progress height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
-    ("predictive_tumble", "weight", "Reward weights", "Predictive tumble", TEACHER_PREDICTIVE_TUMBLE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("predictive_tumble", "weight", "Reward weights", "Predictive tumble", TEACHER_PREDICTIVE_TUMBLE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("predictive_tumble", "action_cap", "Reward weights", "Tumble action cap", PREDICTIVE_TUMBLE_ACTION_CAP, 0.1, 0, 6),
     ("predictive_tumble", "step_radii", "Reward weights", "Up-step height", PREDICTIVE_TUMBLE_STEP_RADII, 0.01, 0, 4),
-    ("upright", "weight", "Penalty weights", "Upright", TEACHER_UPRIGHT_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("wheel_wheel_collision", "weight", "Penalty weights", "Wheel collision", TEACHER_WHEEL_COLLISION_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("action_rate_l2", "weight", "Penalty weights", "Action rate", TEACHER_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("cost_of_transport", "weight", "Penalty weights", "Cost of transport", TEACHER_COT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("heading_error", "weight", "Penalty weights", "Heading error", TEACHER_HEADING_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("upright", "weight", "Penalty weights", "Upright", TEACHER_UPRIGHT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("backward_pitch", "weight", "Penalty weights", "Backward pitch", TEACHER_BACKWARD_PITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("backward_pitch", "deadzone", "Penalty weights", "Backward pitch deadzone", BACKWARD_PITCH_DEADZONE, 0.01, 0, 1.57),
+    ("wheel_wheel_collision", "weight", "Penalty weights", "Wheel collision", TEACHER_WHEEL_COLLISION_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("action_rate_l2", "weight", "Penalty weights", "Action rate", TEACHER_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("tumble_action_rate_l2", "weight", "Penalty weights", "Tumble action rate", TEACHER_TUMBLE_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("limb_torque_l2", "weight", "Penalty weights", "Motor torque", TEACHER_LIMB_TORQUE_WEIGHT, 0.00001, -0.01, 0.01),
-    ("body_ang_vel_xy_l2", "weight", "Penalty weights", "Roll and pitch rate", TEACHER_ROLL_PITCH_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("torso_contact", "weight", "Penalty weights", "Torso contact", TEACHER_TORSO_CONTACT_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("body_ang_vel_xy_l2", "weight", "Penalty weights", "Roll and pitch rate", TEACHER_ROLL_PITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("torso_contact", "weight", "Penalty weights", "Torso contact", TEACHER_TORSO_CONTACT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("torso_contact", "force_ref", "Penalty weights", "Torso force reference", TEACHER_TORSO_CONTACT_FORCE_REF_N, 1, 1, 200),
-    ("wheel_slip", "weight", "Penalty weights", "Wheel slip", TEACHER_SLIP_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("body_roll_l2", "weight", "Penalty weights", "Body roll", TEACHER_BODY_ROLL_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("hip_pose", "weight", "Penalty weights", "Hip pose", TEACHER_HIP_POSE_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("shin_level", "weight", "Penalty weights", "Shin level", TEACHER_SHIN_LEVEL_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("flat_tumble", "weight", "Penalty weights", "Flat tumble", TEACHER_FLAT_TUMBLE_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("wheel_slip", "weight", "Penalty weights", "Wheel slip", TEACHER_SLIP_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("body_roll_l2", "weight", "Penalty weights", "Body roll", TEACHER_BODY_ROLL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("hip_pose", "weight", "Penalty weights", "Hip pose", TEACHER_HIP_POSE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("hip_inward", "weight", "Penalty weights", "Hip inward", TEACHER_HIP_INWARD_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("shin_level", "weight", "Penalty weights", "Shin level", TEACHER_SHIN_LEVEL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("flat_tumble", "weight", "Penalty weights", "Flat tumble", TEACHER_FLAT_TUMBLE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
     ("flat_tumble", "min_height", "Penalty weights", "Flat tumble height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
-    ("tumble_switch", "weight", "Penalty weights", "Tumble switch", TEACHER_TUMBLE_SWITCH_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("stand_still", "weight", "Penalty weights", "Stand still", TEACHER_STAND_STILL_WEIGHT, _WEIGHT_STEP, -20, 20),
-    ("stuck", "weight", "Penalty weights", "Stuck", TEACHER_STUCK_WEIGHT, _WEIGHT_STEP, -20, 20),
+    ("tumble_switch", "weight", "Penalty weights", "Tumble switch", TEACHER_TUMBLE_SWITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("tumble_wheel_speed", "weight", "Penalty weights", "Tumble wheel speed", TEACHER_TUMBLE_WHEEL_SPEED_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("tumble_wheel_speed", "std", "Penalty weights", "Tumble wheel width", TUMBLE_WHEEL_SPEED_STD, 0.5, 0.5, 60),
+    ("stand_still", "weight", "Penalty weights", "Stand still", TEACHER_STAND_STILL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("stuck", "weight", "Penalty weights", "Stuck", TEACHER_STUCK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
   )
   fields = [
     _note(
@@ -1652,37 +1925,38 @@ def _reward_fields() -> list[Field]:
       "Widths",
       "A width is the kernel tolerance: larger treats a miss more like a hit. A CURRICULUM badge means the Curriculum tab ramp owns that value.",
     ),
-    _num(
-      ("rewards", "cost_of_transport", "weight"),
-      "rewards",
-      "Reward weights",
-      "Cost of transport",
-      TEACHER_COT_WEIGHT,
-      _WEIGHT_STEP,
-      0,
-      20,
-      "Non-negative weight on the negative cost-of-transport term. The default curriculum ramp overrides this.",
-    ),
   ]
   hints = {
+    ("cost_of_transport", "weight"): "Positive cost of transport, P / (m g max(commanded speed, 0.1)). A negative weight penalizes it. A Curriculum ramp owns the weight while it lists it.",
     ("nominal_ride_height", "target_height"): "Meters of torso clearance the ride-height kernel aims for.",
     ("torso_contact", "force_ref"): "Newtons. The torso-contact penalty saturates at this force.",
     ("action_rate_l2", "weight"): "Sum of squared changes in the raw action. The tumble column is left out.",
-    ("climb_progress", "weight"): "Scales a term that rises toward 1 while tumbling on a bump, stairs, or the cube field with a positive forward command and a tall object in the height scan.",
+    ("tumble_action_rate_l2", "weight"): "Squared change in the raw tumble action. A controller without knee tumble, including the 10-D controller, returns 0.",
+    ("climb_progress", "weight"): "Scales a term that rises toward 1 while the raw tumble action is above the knee tumble threshold from the Simulation tab, on a bump, inverse stairs, the terrace, or the cube field, with a positive forward command and an upward step under the robot or one scan cell outside it. At or below that threshold, including while the knees coast, it pays nothing. A drop pays nothing. Speed is along the integrated heading, so a swerve does not count. A stair still farther ahead pays nothing, and stairs down pay nothing.",
     ("climb_progress", "speed"): "Forward speed, in m/s. The term is about 0.6 here and near 1 at a few times this speed.",
-    ("climb_progress", "min_height"): "Meters. The height scan must contain a surface at least this far above its lowest hit. One wheel radius is 0.11 m.",
-    ("predictive_tumble", "weight"): "Raw tumble action, capped at 3, while the forward command is at least 0.2 m/s and the height scan shows an upward step. Downward steps return 0.",
+    ("climb_progress", "min_height"): "Meters. A forward-adjacent ray pair under the robot, or one scan cell outside it, must rise by at least this. A drop does not count. One wheel radius is 0.11 m. Rays farther ahead are ignored.",
+    ("predictive_tumble", "weight"): "Raw tumble action, capped at the tumble action cap, minus the knee tumble threshold. Positive only above that threshold. On the 10-D controller the mean of the four signed knee actions is capped the same way and is not shifted, so it is 0 at a zero mean, positive for a forward tumble, and negative for an anti-tumble. Front-left and back-right need a negative action. On while the forward command is at least 0.2 m/s and the height scan shows an upward step. Downward steps return 0.",
+    ("predictive_tumble", "action_cap"): "Raw tumble action stops growing here. Past this the bonus is flat at the cap minus the knee tumble threshold. On the 10-D controller each signed knee action stops growing here before the four are averaged, and the flat bonus is the cap. Below zero that mean stays negative.",
     ("predictive_tumble", "step_radii"): "Wheel radii. Forward-adjacent rays ahead of the torso must rise by at least this much. Two thirds of the 0.11 m wheel is about 0.073 m. A step already behind the torso does not count.",
-    ("combined_tracking", "weight"): "Scales the product of the forward and yaw kernels. Either miss drives the bonus toward zero.",
+    ("track_linear_velocity", "weight"): "Ground speed along the integrated heading, compared with the forward command. A swerve off that heading drops the kernel until the robot turns back.",
+    ("heading_error", "weight"): "1 − cos of the heading error. Zero when the robot faces the integrated yaw reference, and 2 when it faces the opposite way. Near vertical the term is 0.",
+    ("combined_tracking", "weight"): "Scales the product of the forward and yaw kernels. Forward speed is along the integrated heading. Either miss drives the bonus toward zero.",
     ("combined_tracking", "lin_std"): "Forward-speed tolerance of the combined bonus, in m/s. Matches the forward tracking width.",
     ("combined_tracking", "ang_std"): "Yaw-rate tolerance of the combined bonus, in rad/s. Matches the yaw tracking width.",
-    ("hip_pose", "weight"): "Mean squared hip angle from the thigh-down T-pose. Stays on during a spin on flat, wave, and rough ground. Zero only while tumbling on stairs or a speed bump.",
-    ("shin_level", "weight"): "Mean squared shin tilt from horizontal. Zero when each shin is parallel to the ground, including after a half turn. Stays on during a spin on flat, wave, and rough ground, and is zero only while tumbling on stairs or a speed bump.",
-    ("flat_tumble", "weight"): "Absolute tumble action on every terrain when the height scan does not see a tall object. Always on for the wave column. A tall object elsewhere returns 0.",
-    ("flat_tumble", "min_height"): "Meters. The penalty applies when the scan span is below this, except on waves, where it always applies. Same test as climb progress, inverted. One wheel radius is 0.11 m.",
+    ("hip_pose", "weight"): "Mean squared hip angle from the thigh-down T-pose. Zero while the knees are tumbling. The Terrain tab starts this reward at scale 0 on every column.",
+    ("hip_inward", "weight"): "Mean squared inward hip angle. Outward splay and a vertical thigh return 0. Front hips count a positive angle as inward. Rear hips count a negative angle as inward.",
+    ("shin_level", "weight"): "Mean squared shin tilt from horizontal. Zero when each shin is parallel to the ground, including after a half turn. Zero while the knees are tumbling. The Terrain tab starts this reward at scale 0 on every column.",
+    ("flat_tumble", "weight"): "Absolute tumble action on every terrain when the action is above the knee tumble threshold from the Simulation tab and the height scan under the robot, one scan cell outside it, and three scan cells farther forward, does not see a tall object. A stair beyond that window does not count. Always on for the wave column once the action is above that threshold. At or below it, and a tall object in that window, returns 0.",
+    ("flat_tumble", "min_height"): "Meters. The penalty applies when hits under the robot, one scan cell outside that planform, and three scan cells farther forward, span less than this, except on waves, where it always applies. One wheel radius is 0.11 m. Rays beyond those three cells are ignored.",
     ("tumble_switch", "weight"): "1 when the tumble action crosses the spin threshold, otherwise 0. A noisy action that crosses every step pays every step. A committed switch pays once.",
+    ("tumble_wheel_speed", "weight"): "Rises from 0 toward 1 as the commanded wheel speeds leave 0, and only while the tumble action is above the knee tumble threshold. At or below that threshold the term is 0.",
+    ("tumble_wheel_speed", "std"): "rad/s of the wheel velocity command. The penalty is about 0.6 times the weight when the root-mean-square command equals this width.",
     ("stand_still", "weight"): "Sum of absolute raw actions while the linear and yaw commands are both zero. A yaw-in-place command returns 0.",
     ("stuck", "weight"): "1 when the forward command is above 0.2 m/s and body forward speed is below 0.1 m/s. Otherwise 0.",
+    ("upright", "weight"): "1 + g_z on the torso: 0 when level, 1 on its side, 2 inverted. The 12-D controller reads the front torso. The other controllers read the rear torso.",
+    ("body_roll_l2", "weight"): "Squared roll from upright, in rad². The 12-D controller reads the front torso. The other controllers read the rear torso.",
+    ("backward_pitch", "weight"): "Squared nose-up pitch past the deadzone, on the back torso. Nose-down pitch is 0. Active only while tumbling on stairs, the terrace, or a speed bump.",
+    ("backward_pitch", "deadzone"): "Radians of nose-up pitch ignored before the penalty. π/6 rad is 30 degrees.",
   }
   for name, key, group, label, default, step, low, high in rows:
     fields.append(_num(
@@ -1702,7 +1976,7 @@ def _curriculum_fields() -> list[Field]:
     kind="param_ramps",
     default=_default_ramps(),
     low=0,
-    high=20,
+    high=_REWARD_WEIGHT_LIMIT,
     step=0.001,
     hint="Add a reward or hyperparam, then edit its iteration points. The line between two points is a ramp. The last value is held. Remove a parameter to use its Rewards or Hyperparams tab value instead.",
   )
@@ -1783,7 +2057,7 @@ def _observation_fields() -> list[Field]:
         term=term.id,
       ))
   fields.extend((
-    _num(("observations", "scan_length"), "observations", "Height scan", "Scan length", _TEACHER_SCAN_LENGTH, 0.05, 0.4, 3, "Meters, along the robot."),
+    _num(("observations", "scan_length"), "observations", "Height scan", "Scan length", _TEACHER_SCAN_LENGTH, 0.05, 0.4, 3, "Meters along the robot. The grid stays centered on the front body, so a longer scan reaches farther ahead and behind."),
     _num(("observations", "scan_width"), "observations", "Height scan", "Scan width", _TEACHER_SCAN_WIDTH, 0.05, 0.2, 2, "Meters, across the robot."),
     _num(("observations", "scan_resolution"), "observations", "Height scan", "Scan resolution", _TEACHER_SCAN_RESOLUTION, 0.01, 0.02, 0.2, "Meters between rays. Finer makes a larger network."),
   ))
@@ -1836,15 +2110,31 @@ def _randomization_fields() -> list[Field]:
 
 
 def _terrain_fields() -> list[Field]:
-  """Which columns exist, the forward-speed ceiling on each, and their shape."""
+  """Which columns exist, reward scales, command ceilings, and their shape."""
   fields = [
     _note(
       "terrain",
       "Columns",
-      "Velocity command ceiling",
-      "The number beside each column is the fastest forward command there, in m/s. "
-      "Draws are uniform inside the Simulation forward-speed range, and this ceiling cuts that window. Yaw is unchanged.",
-    )
+      "Command ceilings",
+      "Reward scales sit to the left of the two command ceilings. "
+      "Each scale multiplies that reward on the column. "
+      "The velocity ceiling is the fastest forward command there, in m/s. "
+      "The yaw ceiling is the fastest yaw command, in rad/s. "
+      "Draws stay uniform inside the Simulation ranges, and these ceilings cut those windows. "
+      "Hip pose and shin level start at scale 0. A newly added reward starts at scale 1.",
+    ),
+    Field(
+      path=("terrain", "reward_scales"),
+      tab="terrain",
+      group="Columns",
+      label="Reward scales",
+      kind="reward_scales",
+      default=_default_reward_scales(),
+      low=0,
+      high=_REWARD_WEIGHT_LIMIT,
+      step=0.05,
+      hint="Add a reward to give it a scale on every terrain column. Remove it to leave that reward unscaled.",
+    ),
   ]
   for name, label in _COLUMNS:
     fields.append(_switch(
@@ -1856,6 +2146,11 @@ def _terrain_fields() -> list[Field]:
       f"{label} velocity ceiling", _VELOCITY_COMMAND_CEILING_M_S, 0.05, 0, 20,
       term=name, role="ceiling",
     ))
+    fields.append(_num(
+      ("terrain", "angular_velocity_ceiling", name), "terrain", "Columns",
+      f"{label} angular velocity ceiling", _ANGULAR_VELOCITY_COMMAND_CEILING_RAD_S,
+      0.05, 0, 20, term=name, role="yaw_ceiling",
+    ))
   fields.extend((
     Field(
       path=("terrain", "bump_radii"), tab="terrain", group="Shape", label="Bump heights",
@@ -1863,6 +2158,7 @@ def _terrain_fields() -> list[Field]:
       count_min=10, count_max=10, hint="Bump height in wheel radii. Ten values, from the easiest row to the hardest.",
     ),
     _span(("terrain", "wave_amplitude"), "terrain", "Shape", "Wave amplitude", _WAVE_AMPLITUDE, 0.01, 0, 1, hint="Meters, from the easiest row to the hardest."),
+    _num(("terrain", "wave_scale"), "terrain", "Shape", "Wave scale", TEACHER_WAVE_SCALE_M, 0.05, 0.2, 8, "Wavelength in meters. Larger values stretch the waves horizontally."),
     _span(("terrain", "stair_height"), "terrain", "Shape", "Stair height", _ROUGH_TRAIN_STAIR_HEIGHT, 0.01, 0, 0.5, hint="Step height in meters for the pyramids and the terrace, easiest row to hardest."),
     _whole_num(("terrain", "terrace_steps"), "terrain", "Shape", "Terrace steps", TERRACE_FLIGHT_STEPS, 1, 1, 16, "Steps in one flight. The landing follows, then the flight repeats, climbing along the drive direction."),
     _num(("terrain", "terrace_landing_m"), "terrain", "Shape", "Terrace landing", TERRACE_LANDING_M, 0.1, 0, 20, "Meters of flat ground between flights."),
@@ -1883,7 +2179,14 @@ def _simulation_fields() -> list[Field]:
       ("simulation", "action_space"), "simulation", "Action space", "Controller",
       DEFAULT_ACTION_SPACE,
       tuple((space.id, space.label) for space in ACTION_SPACES),
-      "11-D commands hip position, four knee sin poses, one shared tumble speed, and two wheel velocities. 10-D commands the same hips and wheels plus four knee angular velocities, with no tumble and no sin pose.",
+      "11-D commands hip position, four knee sin poses, one shared tumble speed, and two wheel velocities. "
+      "Those hips command outward splay only: front hips at or below straight down, rear hips at or above it. "
+      "11-D+ uses that same tumble plant, but the tumble holds all four shins on one angle while they rotate, "
+      "and each hip commands both sides of straight down out to the ±70° stop. "
+      "10-D commands the same outward hips and wheels plus four knee angular velocities, with no tumble and no sin pose. "
+      "12-D is the 11-D+ knee plant plus a waist position, and it keeps the outward hip clip: "
+      "0 keeps the front body in line, and ±1 twists it ±45°. "
+      "Projected gravity, the upright penalty, and the body-roll penalty use the front torso.",
     ),
     _whole_num(
       ("simulation", "control_hz"), "simulation", "Timing", "Control rate",
@@ -1892,12 +2195,16 @@ def _simulation_fields() -> list[Field]:
     _num(("simulation", "episode_length_s"), "simulation", "Timing", "Episode length", _EPISODE_LENGTH_S, 1, 1, 120, "Seconds before a reset."),
     _num(("simulation", "hip_stiffness"), "simulation", "Actuators", "Hip stiffness", HIP_SERVO_STIFFNESS, 10, 0, 5000, "N·m per radian of hip position error."),
     _num(("simulation", "hip_damping"), "simulation", "Actuators", "Hip damping", HIP_SERVO_DAMPING, 1, 0, 1000, "N·m per rad/s of hip speed."),
-    _num(("simulation", "knee_position_gain"), "simulation", "Actuators", "Knee position gain", KNEE_POSE_STIFFNESS, 1, 0, 500, "N·m per radian of knee position error. Holds the sin pose. The 10-D controller ignores this and holds knee stiffness at 0."),
+    _num(("simulation", "knee_position_gain"), "simulation", "Actuators", "Knee position gain", KNEE_POSE_STIFFNESS, 1, 0, 500, "N·m per radian of knee position error. Holds the sin pose, and on 11-D+ holds the shared tumble angle. The 10-D controller ignores this and holds knee stiffness at 0."),
     _num(("simulation", "knee_velocity_gain"), "simulation", "Actuators", "Knee velocity gain", KNEE_VELOCITY_GAIN, 1, 0, 500, "N·m per rad/s of knee speed error. Tracks tumble speed, and the 10-D knee velocity command."),
+    _num(("simulation", "waist_stiffness"), "simulation", "Actuators", "Waist stiffness", WAIST_POSITION_GAIN, 10, 0, 5000, "N·m per radian of waist position error. The 11-D and 10-D controllers lock the waist and ignore this."),
+    _num(("simulation", "waist_damping"), "simulation", "Actuators", "Waist damping", WAIST_VELOCITY_GAIN, 1, 0, 1000, "N·m per rad/s of waist speed error. The 11-D and 10-D controllers lock the waist and ignore this."),
     _num(("simulation", "hip_action_scale"), "simulation", "Actuators", "Hip action scale", HIP_ACTION_SCALE, 0.01, 0.01, 20, "Radians commanded by an action of 1."),
-    _num(("simulation", "knee_action_scale"), "simulation", "Actuators", "Knee action scale", KNEE_VELOCITY_ACTION_SCALE, 0.1, 0.01, 100, "11-D: rad/s of shared knee spin for each unit the tumble action sits above the threshold. 10-D: rad/s of each knee for one unit of its velocity action."),
+    _num(("simulation", "knee_action_scale"), "simulation", "Actuators", "Knee action scale", KNEE_VELOCITY_ACTION_SCALE, 0.1, 0.01, 100, "11-D and 11-D+: rad/s of shared knee spin for each unit the tumble action sits above the threshold. 11-D+ uses that rate to advance one shin angle. 10-D: rad/s of each knee for one unit of its velocity action."),
+    _num(("simulation", "knee_tumble_threshold"), "simulation", "Actuators", "Knee tumble threshold", KNEE_TUMBLE_THRESHOLD, 0.05, 0.05, 6, "Raw tumble action that starts the shared knee spin. Speed is zero here and rises with the knee action scale above it. Rewards that test a spin use this same value. The 10-D controller ignores it."),
     _num(("simulation", "wheel_action_scale"), "simulation", "Actuators", "Wheel action scale", WHEEL_ACTION_SCALE, 0.5, 0.01, 100, "rad/s commanded by an action of 1."),
     _span(("simulation", "lin_vel_x"), "simulation", "Commands", "Forward speed", _TRAIN_LIN_VEL_X, 0.05, -20, 20, hint="Commanded forward speed, m/s."),
+    _span(("simulation", "command_interval"), "simulation", "Commands", "Command interval", _COMMAND_RESAMPLE_S, 1, 1, 120, whole=True, hint="Seconds until the next command. Each draw picks a new wait in this window."),
     _span(("simulation", "ang_vel_z"), "simulation", "Commands", "Yaw rate", _TRAIN_ANG_VEL_Z, 0.05, -20, 20, hint="Commanded yaw rate, rad/s."),
     _num(("simulation", "standing_fraction"), "simulation", "Commands", "Standing fraction", _TRAIN_STANDING_PROB, 0.01, 0, 1, "Chance a new command has zero linear speed."),
     _num(("simulation", "standing_yaw_fraction"), "simulation", "Commands", "Standing yaw fraction", _TRAIN_STANDING_YAW_FRACTION, 0.01, 0, 1, "Share of those zero-linear commands that keep a yaw rate. The rest are a full stop."),
@@ -1925,7 +2232,16 @@ def _hyper_fields() -> list[Field]:
       "hyperparams", "Network", "Resume",
       "Widths and the latent size cannot resume an older checkpoint.",
     ),
-    _num(("hyperparams", "init_std"), "hyperparams", "Network", "Initial action std", actor["distribution_cfg"]["init_std"], 0.01, 0.01, 2, "Starting standard deviation of the action Gaussian."),
+    _num(("hyperparams", "init_std_hip"), "hyperparams", "Network", "Hip initial std", INIT_STD_HIP, 0.01, 0.01, 2, "Hips. Starting standard deviation of the four hip actions."),
+    _num(("hyperparams", "std_floor_hip"), "hyperparams", "Network", "Hip std floor", STD_FLOOR_HIP, 0.01, 0.01, 2, "Hips. The learned standard deviation cannot fall below this.", role="floor"),
+    _num(("hyperparams", "init_std_knee"), "hyperparams", "Network", "Knee initial std", INIT_STD_KNEE, 0.01, 0.01, 2, "Knees. Starting standard deviation of the four knee actions."),
+    _num(("hyperparams", "std_floor_knee"), "hyperparams", "Network", "Knee std floor", STD_FLOOR_KNEE, 0.01, 0.01, 2, "Knees. The learned standard deviation cannot fall below this.", role="floor"),
+    _num(("hyperparams", "init_std_tumble"), "hyperparams", "Network", "Tumble initial std", INIT_STD_TUMBLE, 0.01, 0.01, 2, "Tumble. Starting standard deviation of the tumble action. The 10-D controller ignores it."),
+    _num(("hyperparams", "std_floor_tumble"), "hyperparams", "Network", "Tumble std floor", STD_FLOOR_TUMBLE, 0.01, 0.01, 2, "Tumble. The learned standard deviation cannot fall below this. The 10-D controller ignores it.", role="floor"),
+    _num(("hyperparams", "init_std_waist"), "hyperparams", "Network", "Waist initial std", INIT_STD_WAIST, 0.01, 0.01, 2, "Waist. Starting standard deviation of the waist action. The 11-D and 10-D controllers ignore it."),
+    _num(("hyperparams", "std_floor_waist"), "hyperparams", "Network", "Waist std floor", STD_FLOOR_WAIST, 0.01, 0.01, 2, "Waist. The learned standard deviation cannot fall below this. The 11-D and 10-D controllers ignore it.", role="floor"),
+    _num(("hyperparams", "init_std_wheel"), "hyperparams", "Network", "Wheel initial std", INIT_STD_WHEEL, 0.01, 0.01, 2, "Wheels. Starting standard deviation of the two wheel actions."),
+    _num(("hyperparams", "std_floor_wheel"), "hyperparams", "Network", "Wheel std floor", STD_FLOOR_WHEEL, 0.01, 0.01, 2, "Wheels. The learned standard deviation cannot fall below this.", role="floor"),
     _whole_num(("hyperparams", "latent_dim"), "hyperparams", "Network", "Latent size", actor["latent_dim"], 1, 1, 256, "Width of the vector the privileged encoder hands the actor."),
     Field(
       path=("hyperparams", "actor_hidden"), tab="hyperparams", group="Network",

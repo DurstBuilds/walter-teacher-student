@@ -200,6 +200,12 @@ def _save_appearance(handler: Handler) -> None:
   handler.send_json(200, saved)
 
 
+def _save_launch(handler: Handler) -> None:
+  """Remember the typed run suffix and the other launch fields."""
+  saved = write_launch(repo_root(), handler.read_json())
+  handler.send_json(200, saved)
+
+
 def _save_config(handler: Handler) -> None:
   """Replace the armed overlay with the posted values."""
   body = handler.read_json()
@@ -329,6 +335,7 @@ _ROUTES = {
   ("GET", "/api/config"): _config,
   ("POST", "/api/config"): _save_config,
   ("POST", "/api/appearance"): _save_appearance,
+  ("POST", "/api/launch"): _save_launch,
   ("POST", "/api/presets"): _save_preset,
   ("POST", "/api/presets/load"): _load_preset,
   ("POST", "/api/runs/rename"): _rename,

@@ -141,7 +141,15 @@ _ACTION_KIND = {
   "LockableWheelVelocityAction": "velocity",
   "AbsoluteKneeSinAction": "sin pose",
   "KneeTumbleAction": "tumble",
+  "EqualKneeTumbleAction": "tumble",
+  "SideCoupledWheelVelocityAction": "action",
 }
+# Shared knee spin. The 11-D+ class subclasses the 11-D one, but this file
+# matches on the class name so the subclass needs its own entry.
+_TUMBLE_ACTIONS = frozenset({"KneeTumbleAction", "EqualKneeTumbleAction"})
+# Policy order is [left, right]. The term's target list is the eight axles.
+_SIDE_COUPLED_WHEEL = "SideCoupledWheelVelocityAction"
+_SIDE_WHEEL_LABELS = ("Left wheels", "Right wheels")
 
 
 def action_groups(
@@ -163,7 +171,7 @@ def action_groups(
 
 
 class ActionSidebar:
-  """One signed-bar folder per action term, scaled into physical units."""
+  """One signed-bar folder per action term."""
 
   def __init__(
     self,
@@ -222,14 +230,33 @@ def _term_channels(
   term: Any,
   joint_label: Callable[[str], str] | None,
 ) -> list[ActionChannel]:
+  if type(term).__name__ == _SIDE_COUPLED_WHEEL:
+    return _side_wheel_channels(term)
   names = list(getattr(term, "target_names", []) or [])
   channels: list[ActionChannel] = []
   for index in range(int(term.action_dim)):
-    if type(term).__name__ == "KneeTumbleAction":
+    if type(term).__name__ in _TUMBLE_ACTIONS:
       label = "all knees"
     else:
       raw_name = names[index] if index < len(names) else str(index)
       label = joint_label(raw_name) if joint_label is not None else raw_name
+    channels.append(ActionChannel(label, term, index))
+  return channels
+
+
+def _side_wheel_channels(term: Any) -> list[ActionChannel]:
+  """One bar per side. Index 0 is left and index 1 is right.
+
+  ``target_names`` lists the eight axles, left group first. Using the first
+  two of those names would label both policy outputs as left wheels.
+  """
+  count = int(term.action_dim)
+  channels: list[ActionChannel] = []
+  for index in range(count):
+    if count == len(_SIDE_WHEEL_LABELS):
+      label = _SIDE_WHEEL_LABELS[index]
+    else:
+      label = f"Wheel {index + 1}"
     channels.append(ActionChannel(label, term, index))
   return channels
 
@@ -263,17 +290,26 @@ def _scaled_command(term: Any, env_idx: int, index: int) -> tuple[float, float]:
   """Physical command and the full-scale bar for one action column.
 
   The bar fills when the raw policy output reaches ±1. The printed number
-  is that output times the term scale, in radians or rad/s. Knee tumble
-  prints the raw action itself. Its spin command stays 0 until that action
-  crosses the latch, so the speed is not a readout of the policy output.
+  is that output times the term scale, in radians or rad/s. Both tumble
+  actions and the side-coupled wheels print the raw action itself. Wheel
+  speed is that action times the term scale, so the speed is not the policy output.
   """
-  if type(term).__name__ == "KneeTumbleAction":
+  class_name = type(term).__name__
+  if class_name in _TUMBLE_ACTIONS:
     return _tumble_command(term, env_idx)
+  if class_name == _SIDE_COUPLED_WHEEL:
+    return _raw_command(term, env_idx, index)
   raw = float(term.raw_action[env_idx, index].detach().cpu())
   scale = _scale_at(term, env_idx, index)
   if not math.isfinite(scale) or scale == 0.0:
     return raw, 1.0
   return raw * scale, abs(scale)
+
+
+def _raw_command(term: Any, env_idx: int, index: int) -> tuple[float, float]:
+  """Policy output. The bar is full at ±1, before any speed scale."""
+  raw = float(term.raw_action[env_idx, index].detach().cpu())
+  return raw, 1.0
 
 
 def _tumble_command(term: Any, env_idx: int) -> tuple[float, float]:
