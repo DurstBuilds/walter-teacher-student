@@ -34,6 +34,7 @@ from walter_rl.tasks.velocity.mdp.knee_actions import (
   KneeTumbleAction,
   _approaching_command,
   _wrap_to_pi,
+  commanded_world_shin,
   nearest_knee_target,
 )
 from walter_rl.tasks.velocity.mdp.speed_bump import HfSpeedBumpRoundCfg
@@ -116,7 +117,7 @@ def _print_command_summary(env: ManagerBasedRlEnv) -> None:
     "hip [0:4] -> position -> position PD -> scale ±70 deg, offset at the default pose"
   )
   print(
-    "knee [4:8] -> -sin(world shin) in [0, 1]; fl and br axes are -Y -> position PD "
+    "knee [4:8] -> forward-wheel lift in [0, 1]; fl and br axes are -Y -> position PD "
     f"(stiffness {KNEE_POSE_STIFFNESS:g}, damping {KNEE_VELOCITY_GAIN:g})"
   )
   print(
@@ -267,10 +268,13 @@ def _command_shift(tumble) -> torch.Tensor:
   """``wrap(shin - command)`` for every knee. Forward coast increases it."""
   robot = tumble._env.scene["robot"]
   joints = robot.data.joint_pos
-  shin = _wrap_to_pi(
-    joints[:, tumble._hip_ids] + tumble._axis_signs * joints[:, tumble._knee_ids]
+  hip = joints[:, tumble._hip_ids]
+  knee = joints[:, tumble._knee_ids]
+  shin = _wrap_to_pi(hip + tumble._axis_signs * knee)
+  target = commanded_world_shin(
+    tumble._pose_term()._asin, hip, knee, tumble._axis_signs
   )
-  return _wrap_to_pi(shin - tumble._pose_term()._neg_asin)
+  return _wrap_to_pi(shin - target)
 
 
 def _assert_settle_rule() -> None:
@@ -285,7 +289,15 @@ def _assert_settle_rule() -> None:
   target = nearest_knee_target(cmd, hip, current)
   held = wrap_to_pi(target - current)
   if float(held.abs().max()) > _POSE_EPS:
-    raise SystemExit(f"Sine pose moved off a sine zero by {held.tolist()}.")
+    raise SystemExit(f"Level pose moved off a horizontal shin by {held.tolist()}.")
+  lifted = nearest_knee_target(torch.ones(2), hip, current)
+  world = wrap_to_pi(hip + lifted)
+  want = torch.tensor([-0.5 * torch.pi, 0.5 * torch.pi])
+  miss = float(wrap_to_pi(world - want).abs().max())
+  if miss > _POSE_EPS:
+    raise SystemExit(
+      f"Half-turn lift targeted world shin {world.tolist()}, expected {want.tolist()}."
+    )
 
 
 def _assert_coasting_speed(env: ManagerBasedRlEnv, tumble, knee) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from walter_rl.panel.catalog import catalog, list_runs
 from walter_rl.panel.commands import (
@@ -27,6 +27,7 @@ from walter_rl.panel.overlay import (
   read_active,
   read_appearance,
   read_launch,
+  read_preset,
   rename_teacher_run,
   resolve_teacher_run,
   save_preset,
@@ -195,7 +196,7 @@ def _config(handler: Handler) -> None:
 
 
 def _save_appearance(handler: Handler) -> None:
-  """Remember the theme, brightness, and training-params fold."""
+  """Remember the theme, brightness, font size, font weight, and training-params fold."""
   saved = write_appearance(repo_root(), handler.read_json())
   handler.send_json(200, saved)
 
@@ -218,7 +219,7 @@ def _save_config(handler: Handler) -> None:
 
 
 def _save_preset(handler: Handler) -> None:
-  """Save the posted tab under a name and keep the armed overlay in sync."""
+  """Save the posted overlay under a name and keep the armed file in sync."""
   body = handler.read_json()
   raw = body.get("values")
   if not isinstance(raw, dict):
@@ -227,7 +228,6 @@ def _save_preset(handler: Handler) -> None:
   write_active(repo_root(), overlay)
   saved = save_preset(
     repo_root(),
-    str(body.get("tab", "")),
     body.get("name"),
     overlay,
     body.get("run_name", ""),
@@ -238,10 +238,18 @@ def _save_preset(handler: Handler) -> None:
 
 
 def _load_preset(handler: Handler) -> None:
-  """Load one named tab into the armed overlay."""
+  """Load one named preset into the armed overlay."""
   body = handler.read_json()
-  overlay = load_preset(repo_root(), str(body.get("tab", "")), body.get("name"))
+  overlay = load_preset(repo_root(), body.get("name"))
   handler.send_json(200, _config_payload(overlay))
+
+
+def _preview_preset(handler: Handler) -> None:
+  """Return one saved overlay without arming it."""
+  query = parse_qs(urlparse(handler.path).query)
+  names = query.get("name") or []
+  overlay = read_preset(repo_root(), names[0] if names else "")
+  handler.send_json(200, {"values": overlay})
 
 
 def _rename(handler: Handler) -> None:
@@ -333,6 +341,7 @@ _ROUTES = {
   ("GET", "/api/checkpoints"): _checkpoints,
   ("GET", "/api/job"): _job,
   ("GET", "/api/config"): _config,
+  ("GET", "/api/presets"): _preview_preset,
   ("POST", "/api/config"): _save_config,
   ("POST", "/api/appearance"): _save_appearance,
   ("POST", "/api/launch"): _save_launch,

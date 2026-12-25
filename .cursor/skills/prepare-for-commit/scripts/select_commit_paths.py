@@ -12,16 +12,7 @@ from pathlib import Path
 RUN_ROOT = Path("logs/rsl_rl/walter_fs_privileged_teacher")
 PRESET_ROOT = Path("logs/panel/presets")
 RUN_COUNT = 5
-PRESETS_PER_TAB = 3
-TABS = (
-  "rewards",
-  "curriculum",
-  "observations",
-  "randomization",
-  "terrain",
-  "simulation",
-  "hyperparams",
-)
+PRESET_COUNT = 3
 GITHUB_FILE_LIMIT = 100 * 1024 * 1024
 _CHECKPOINT = re.compile(r"model_(\d+)\.pt$")
 
@@ -107,17 +98,14 @@ def _highest_checkpoint(run: Path) -> Path | None:
 
 
 def _preset_paths(root: Path) -> list[Path]:
-  """Three newest presets in each panel tab. Fewer when a tab has fewer."""
-  chosen: list[Path] = []
-  for tab in TABS:
-    folder = root / PRESET_ROOT / tab
-    if not folder.is_dir():
-      print(f"Missing preset tab: {PRESET_ROOT / tab}", file=sys.stderr)
-      continue
-    files = [path for path in folder.glob("*.json") if path.is_file()]
-    files.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    chosen.extend(files[:PRESETS_PER_TAB])
-  return chosen
+  """Three newest whole-panel presets. Fewer when fewer files exist."""
+  folder = root / PRESET_ROOT
+  if not folder.is_dir():
+    print(f"Missing preset folder: {PRESET_ROOT}", file=sys.stderr)
+    return []
+  files = [path for path in folder.glob("*.json") if path.is_file()]
+  files.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+  return files[:PRESET_COUNT]
 
 
 def _is_over_github_limit(path: Path) -> bool:

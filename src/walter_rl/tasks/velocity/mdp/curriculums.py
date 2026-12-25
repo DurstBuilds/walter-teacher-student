@@ -116,7 +116,7 @@ def _level_stats(env) -> dict[str, torch.Tensor]:
   return result
 
 
-_BUMP_COLUMNS = ("speed_bump_round", "speed_bump_square")
+_BUMP_COLUMNS = ("speed_bump_round", "speed_bump_square", "barriers")
 _EASY_COLUMNS = ("flat", "wave")
 _FACE_COLUMNS = _BUMP_COLUMNS + (
   "pyramid_stairs",
@@ -315,8 +315,8 @@ def face_tile_forward(
   """Aim bump, stair, and terrace spawns along tile +x.
 
   ``reset_base`` draws yaw from a full turn. Tiles are axis-aligned, so yaw
-  0 is the tile +x that meets the bumps, stairs, and terrace head-on. Flat and wave
-  keep the sampled yaw.
+  0 is the tile +x that meets the bumps, barriers, stairs, and terrace head-on.
+  Flat and wave keep the sampled yaw.
   """
   env_ids = _env_ids(env, env_ids)
   picked = _column_members(env, env_ids, _FACE_COLUMNS)

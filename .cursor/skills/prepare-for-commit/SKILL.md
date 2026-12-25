@@ -4,8 +4,8 @@ description: >-
   Stage this repository for a GitHub commit. Includes `.cursor/skills` and
   `.cursor/rules`. Force-adds TensorBoard logs, overlays, and layouts from the
   five most recently trained privileged-teacher runs, plus only each run's
-  highest model checkpoint, and the three newest panel presets in each
-  configuration tab. Leaves every other run, checkpoint, video, and gitignored
+  highest model checkpoint, and the three newest whole-panel presets.
+  Leaves every other run, checkpoint, video, and gitignored
   log unstaged. Use when the user asks to prepare for commit, prepare the repo
   for GitHub, or stage a commit of this training repo.
 ---
@@ -33,7 +33,7 @@ The script selects:
 - The five run folders under `logs/rsl_rl/walter_fs_privileged_teacher/` whose highest checkpoint was written most recently. A folder with no `model_<N>.pt` is not a trained run.
 - For each of those runs: every `events.out.tfevents*` file, plus `overlay.json` and `layout.json` when present.
 - For each of those runs: only the `model_<N>.pt` with the largest `N`.
-- The three newest `*.json` presets, by modification time, in each tab under `logs/panel/presets/`: `rewards`, `curriculum`, `observations`, `randomization`, `terrain`, `simulation`, `hyperparams`. A tab with fewer than three files contributes all of them.
+- The three newest whole-panel `*.json` presets, by modification time, under `logs/panel/presets/`. Older per-tab folders under that path are ignored. If fewer than three files exist, all of them are selected.
 
 When the user names particular runs in the same request, use those folders instead of the last five. Keep one highest checkpoint per named run. Keep the preset rule unchanged.
 
@@ -63,7 +63,7 @@ Also unstage secrets if any were picked up: `.env`, credential files, and privat
 - Every `model_*.pt` except the highest checkpoint of each selected run.
 - `eval_vids/`, the run's `git/` snapshot, `logs/bench/`, `logs/speed/`, and the `speed_*.txt` files.
 - `logs/panel/active.json`, `launch.json`, and `appearance.json`.
-- Older presets beyond the three newest in each tab.
+- Older presets beyond the three newest whole-panel files.
 
 ## Finish
 

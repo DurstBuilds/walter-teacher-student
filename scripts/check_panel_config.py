@@ -7,8 +7,11 @@ field, or a bad run name is accepted.
 from __future__ import annotations
 
 import inspect
+import json
+import tempfile
 
 from datetime import datetime
+from pathlib import Path
 
 from walter_rl.assets.walter_fs.waist import WAIST_EFFORT_LIMIT, is_waist_actuator
 from walter_rl.assets.walter_fs.walter_constants import (
@@ -36,8 +39,14 @@ from walter_rl.panel.overlay import (
   preset_save_name,
   default_overlay,
   layout_fingerprint,
+  list_presets,
+  load_preset,
   overlay_for_checkpoint,
   parse_overlay,
+  read_active,
+  read_preset,
+  save_preset,
+  write_active,
 )
 from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
   expand_action_std,
@@ -58,7 +67,9 @@ from walter_rl.rl.action_noise import (
 )
 from walter_rl.rl.ppo import privileged_teacher_ppo_runner_cfg
 from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
+  _TEACHER_SCAN_MAX_DISTANCE,
   _TEACHER_SCAN_OFFSET,
+  _TEACHER_SCAN_ORIGIN_Z,
   _ANGULAR_VELOCITY_COMMAND_CEILING_RAD_S,
   _TRAIN_ANG_VEL_Z,
   _TRAIN_LIN_VEL_X,
@@ -80,6 +91,7 @@ def main() -> None:
   _scan_edit_reaches_the_sensor()
   _edit_changes_only_its_fields()
   _bad_names_rejected()
+  _whole_panel_presets()
   _saved_layout_restores_joint_position()
   _old_overlay_omits_heading()
   _randomization_switch_removes_draws()
@@ -100,6 +112,7 @@ def main() -> None:
   _playback_uses_the_armed_commands()
   _stair_height_reaches_training_playback_and_debug()
   _terrace_reaches_training_and_playback()
+  _barriers_reach_training_and_playback()
   _cube_width_reaches_the_grid()
   _wave_scale_reaches_the_grid()
   print("panel config passed")
@@ -190,6 +203,23 @@ def _expect_scan(
     raise SystemExit(
       f"Height scan center is {pattern.offset}, expected {_TEACHER_SCAN_OFFSET}."
     )
+  if float(getattr(pattern, "offset_z", 0.0)) != _TEACHER_SCAN_ORIGIN_Z:
+    raise SystemExit(
+      f"Height scan origin z is {getattr(pattern, 'offset_z', None)}, "
+      f"expected {_TEACHER_SCAN_ORIGIN_Z}."
+    )
+  frame = scan.frame
+  frame_type = getattr(frame, "type", None)
+  frame_name = getattr(frame, "name", None)
+  if frame_type != "body" or frame_name != "back_torso":
+    raise SystemExit(
+      f"Height scan frame is {frame}, expected body back_torso."
+    )
+  if float(scan.max_distance) != _TEACHER_SCAN_MAX_DISTANCE:
+    raise SystemExit(
+      f"Height scan max distance is {scan.max_distance}, "
+      f"expected {_TEACHER_SCAN_MAX_DISTANCE}."
+    )
   if bool(scan.debug_vis) != drawn or bool(scan.debug_vis_enabled) != drawn:
     raise SystemExit(f"Height scan drawing is {scan.debug_vis}, expected {drawn}.")
 
@@ -255,6 +285,72 @@ def _bad_names_rejected() -> None:
   except OverlayError:
     return
   raise SystemExit("Accepted a preset name longer than a dated run folder.")
+
+
+def _whole_panel_presets() -> None:
+  """A preset stores every tab, and a hover read leaves the armed file alone."""
+  with tempfile.TemporaryDirectory() as raw:
+    root = Path(raw)
+    armed = default_overlay()
+    armed["observations"]["terms"]["command"]["enabled"] = False
+    armed["observations"]["terms"]["joint_pos"]["enabled"] = True
+    write_active(root, parse_overlay(armed))
+    _assert_preset_round_trip(root)
+    _assert_legacy_preset_merge(root)
+
+
+def _assert_preset_round_trip(root: Path) -> None:
+  """Save and load replace the whole overlay. Preview does not write it."""
+  saved = default_overlay()
+  saved["rewards"]["track_linear_velocity"]["weight"] = 4.5
+  saved["hyperparams"]["learning_rate"] = 0.0002
+  name = save_preset(root, "round_trip", saved)
+  if name != "round_trip":
+    raise SystemExit("A typed whole-panel preset name was replaced.")
+  current = default_overlay()
+  current["rewards"]["track_linear_velocity"]["weight"] = 1.0
+  write_active(root, parse_overlay(current))
+  before = (root / "logs/panel/active.json").read_text()
+  preview = read_preset(root, "round_trip")
+  if preview["rewards"]["track_linear_velocity"]["weight"] != 4.5:
+    raise SystemExit("Preview did not return the saved reward weight.")
+  if preview["hyperparams"]["learning_rate"] != 0.0002:
+    raise SystemExit("Preview did not return the saved learning rate.")
+  if (root / "logs/panel/active.json").read_text() != before:
+    raise SystemExit("Preview wrote the armed overlay.")
+  loaded = load_preset(root, "round_trip")
+  armed, _warning = read_active(root)
+  if loaded != armed:
+    raise SystemExit("Load did not arm the saved overlay.")
+  if armed["rewards"]["track_linear_velocity"]["weight"] != 4.5:
+    raise SystemExit("Load left the previous reward weight in place.")
+  if armed["hyperparams"]["learning_rate"] != 0.0002:
+    raise SystemExit("Load left the previous learning rate in place.")
+
+
+def _assert_legacy_preset_merge(root: Path) -> None:
+  """Old per-tab files merge by name, and missing tabs come from the armed overlay."""
+  armed = default_overlay()
+  armed["observations"]["terms"]["command"]["enabled"] = False
+  armed["observations"]["terms"]["joint_pos"]["enabled"] = True
+  write_active(root, parse_overlay(armed))
+  armed, _warning = read_active(root)
+  rewards = dict(armed["rewards"])
+  rewards["track_linear_velocity"] = dict(rewards["track_linear_velocity"])
+  rewards["track_linear_velocity"]["weight"] = 7.25
+  folder = root / "logs/panel/presets/rewards"
+  folder.mkdir(parents=True, exist_ok=True)
+  (folder / "legacy_partial.json").write_text(json.dumps(rewards, indent=2) + "\n")
+  names = list_presets(root)
+  if "legacy_partial" not in names:
+    raise SystemExit("A leftover per-tab preset was not migrated.")
+  merged = read_preset(root, "legacy_partial")
+  if merged["rewards"]["track_linear_velocity"]["weight"] != 7.25:
+    raise SystemExit("Migration did not keep the saved rewards tab.")
+  if merged["observations"]["terms"]["joint_pos"]["enabled"] is not True:
+    raise SystemExit("Migration did not fill a missing tab from the armed overlay.")
+  if merged["observations"]["terms"]["command"]["enabled"] is not False:
+    raise SystemExit("Migration replaced a missing observation tab with the code default.")
 
 
 def _randomization_switch_removes_draws() -> None:
@@ -1035,6 +1131,73 @@ def _terrace_reaches_training_and_playback() -> None:
     raise SystemExit(f"The panel landing did not reach the terrace layout: {gap.x1 - gap.x0:g} m.")
 
 
+def _barriers_reach_training_and_playback() -> None:
+  """One 1 m box per row, panel heights in meters, and the column can turn off."""
+  import mujoco
+  import numpy as np
+
+  from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import TEACHER_BARRIER_HEIGHT_M
+  from walter_rl.tasks.velocity.mdp.barriers import (
+    BARRIER_DEPTH_M,
+    BarrierCfg,
+    barrier_center_x,
+  )
+
+  overlay = default_overlay()
+  if overlay["terrain"]["columns"].get("barriers") is not True:
+    raise SystemExit("The barriers column is missing from the terrain tab.")
+  if tuple(overlay["terrain"]["barrier_heights"]) != TEACHER_BARRIER_HEIGHT_M:
+    raise SystemExit("Default barrier heights drifted from the teacher constant.")
+  cfg = BarrierCfg(proportion=1.0, terrain_name="barriers", height_m=TEACHER_BARRIER_HEIGHT_M)
+  cfg.size = (8.0, 8.0)
+  built = cfg.function(0.0, mujoco.MjSpec(), np.random.default_rng(0))
+  boxes = [
+    geom.geom for geom in built.geometries
+    if geom.geom is not None and geom.geom.type == mujoco.mjtGeom.mjGEOM_BOX
+    and geom.geom.size[2] < 0.2
+  ]
+  walls = [box for box in boxes if abs(float(box.size[0]) * 2.0 - BARRIER_DEPTH_M) < 1e-6]
+  if len(walls) != 1:
+    raise SystemExit(f"Row 0 built {len(walls)} barrier boxes.")
+  wall = walls[0]
+  if abs(float(wall.size[2]) * 2.0 - (TEACHER_BARRIER_HEIGHT_M[0] + 0.01)) > 1e-6:
+    raise SystemExit(f"Row 0 barrier thickness is {float(wall.size[2]) * 2.0}.")
+  center = barrier_center_x(8.0, cfg.border_width, BARRIER_DEPTH_M)
+  if abs(float(wall.pos[0]) - center) > 1e-6:
+    raise SystemExit(f"Barrier center is {wall.pos[0]}, expected {center}.")
+  if built.origin[0] >= center - BARRIER_DEPTH_M * 0.5:
+    raise SystemExit("Barrier spawn is not on the approach.")
+  overlay["terrain"]["barrier_heights"] = [0.1] * 10
+  trained = walter_fs_privileged_teacher_env_cfg(play=False)
+  apply_env(trained, overlay)
+  play = walter_fs_privileged_teacher_env_cfg(play=True)
+  apply_playback_terrain(play, overlay)
+  for scene, label in ((trained, "Training"), (play, "Playback")):
+    heights = scene.scene.terrain.terrain_generator.sub_terrains["barriers"].height_m
+    if tuple(heights) != (0.1,) * 10:
+      raise SystemExit(f"{label} barrier heights are {heights}.")
+    scales = scene.rewards["hip_pose"].params["terrain_scale"]
+    if "barriers" not in scales:
+      raise SystemExit(f"{label} hip-pose scales omit barriers.")
+  overlay["terrain"]["columns"]["barriers"] = False
+  apply_playback_terrain(play, overlay)
+  if "barriers" in play.scene.terrain.terrain_generator.sub_terrains:
+    raise SystemExit("Playback kept the barriers column after it was turned off.")
+  stale = default_overlay()
+  stale["terrain"]["reward_scales"].append({
+    "reward": "upright",
+    "scales": {name: 2.0 for name in stale["terrain"]["columns"] if name != "barriers"},
+  })
+  for item in stale["terrain"]["reward_scales"]:
+    item["scales"].pop("barriers", None)
+  parsed = parse_overlay(stale)
+  listed = {item["reward"]: item["scales"] for item in parsed["terrain"]["reward_scales"]}
+  if listed["hip_pose"]["barriers"] != 0.0 or listed["shin_level"]["barriers"] != 0.0:
+    raise SystemExit("A missing barriers scale did not stay 0 for hip pose and shin level.")
+  if listed["upright"]["barriers"] != 1.0:
+    raise SystemExit("A missing barriers scale did not start at 1 for a listed reward.")
+
+
 def _assert_terrace_pattern(length: float, rise: float) -> None:
   """Flights of four rising steps, with a 2 m landing between flights."""
   from walter_rl.tasks.velocity.mdp.terrace_stairs import terrace_profile
@@ -1223,6 +1386,9 @@ def _snapshot(cfg) -> dict:
     "hip_pose_scale": tuple(cfg.rewards["hip_pose"].params["terrain_scale"].items()),
     "shin_level_scale": tuple(cfg.rewards["shin_level"].params["terrain_scale"].items()),
     "terrace": _terrace_shape(cfg),
+    "barrier_heights": tuple(
+      cfg.scene.terrain.terrain_generator.sub_terrains["barriers"].height_m
+    ),
     "cube_width": cfg.scene.terrain.terrain_generator.sub_terrains["random_grid"].grid_width,
     "wave_scale": cfg.scene.terrain.terrain_generator.sub_terrains["wave"].wavelength,
     "wave_amplitude": tuple(

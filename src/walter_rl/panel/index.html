@@ -15,6 +15,20 @@
         var clamped = Math.min(100, Math.max(0, storedBrightness));
         document.documentElement.style.setProperty("--screen-brightness", String(clamped / 100));
       }
+      var storedScale = Number(localStorage.getItem("walter-panel-font-scale"));
+      if (Number.isFinite(storedScale)) {
+        var scale = Math.min(140, Math.max(80, storedScale));
+        document.documentElement.style.setProperty("--font-scale", String(scale / 100));
+      }
+      var storedWeight = localStorage.getItem("walter-panel-font-weight");
+      if (storedWeight === "medium" || storedWeight === "bold") {
+        document.documentElement.dataset.fontWeight = storedWeight;
+      } else if (localStorage.getItem("walter-panel-font-bold") === "1") {
+        document.documentElement.dataset.fontWeight = "bold";
+      }
+      if (localStorage.getItem("walter-panel-hints") === "0") {
+        document.documentElement.dataset.hints = "off";
+      }
     } catch (error) {}
   </script>
   <style>
@@ -25,6 +39,7 @@
       --body-bg: radial-gradient(ellipse at center, #0c2e18 0%, #031208 64%, #010804 100%);
       --phosphor: #7dff6a;
       --dim: #1e6b34;
+      --muted: #62c454;
       --hot: #e7ffe4;
       --select: #39ff14;
       --ink: #07140c;
@@ -33,9 +48,7 @@
       --line: #1b5c32;
       --danger: #ff6b57;
       --field: #021108;
-      --glow: rgba(125, 255, 106, 0.45);
       --glow-soft: rgba(125, 255, 106, 0.35);
-      --select-glow: rgba(57, 255, 20, 0.8);
       --row-line: rgba(27, 92, 50, 0.85);
       --row-line-soft: rgba(27, 92, 50, 0.7);
       --curve: #7dff6a;
@@ -48,6 +61,7 @@
       --body-bg: #f3f0e8;
       --phosphor: #1c1a16;
       --dim: #6b6560;
+      --muted: #3f3c38;
       --hot: #11100e;
       --select: #1d4f91;
       --ink: #f7f4ee;
@@ -56,9 +70,7 @@
       --line: #c9c2b6;
       --danger: #b42318;
       --field: #fffdf8;
-      --glow: transparent;
       --glow-soft: transparent;
-      --select-glow: transparent;
       --row-line: rgba(28, 26, 22, 0.12);
       --row-line-soft: rgba(28, 26, 22, 0.1);
       --curve: #1d4f91;
@@ -71,6 +83,7 @@
       --body-bg: #121418;
       --phosphor: #e7e5e4;
       --dim: #8d8a86;
+      --muted: #c4c1bc;
       --hot: #fafaf9;
       --select: #d6d3d1;
       --ink: #1c1917;
@@ -79,9 +92,7 @@
       --line: #3f3c39;
       --danger: #f87171;
       --field: #1c1e22;
-      --glow: transparent;
       --glow-soft: transparent;
-      --select-glow: transparent;
       --row-line: rgba(231, 229, 228, 0.12);
       --row-line-soft: rgba(231, 229, 228, 0.08);
       --curve: #e7e5e4;
@@ -91,13 +102,27 @@
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
 
+    html {
+      font-size: calc(16px * var(--font-scale, 1));
+    }
+
+    html[data-font-weight="medium"] body {
+      font-weight: 500;
+    }
+
+    html[data-font-weight="bold"] body {
+      font-weight: 700;
+    }
+
     body {
       margin: 0;
       min-height: 100vh;
       overflow: hidden;
       background: var(--body-bg);
       color: var(--phosphor);
-      font: 14px/1.35 ui-monospace, "Courier New", monospace;
+      font: 0.875rem/1.35 "Ubuntu Mono", ui-monospace, "Courier New", monospace;
+      font-weight: 400;
+      font-synthesis: weight;
     }
 
     .dimmer {
@@ -109,12 +134,43 @@
       opacity: calc(1 - var(--screen-brightness, 1));
     }
 
+    .page {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    .run-status {
+      flex: 0 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem 1.1rem;
+      padding: 0.45rem 1rem;
+      border-bottom: 1px solid var(--line);
+      background: var(--field);
+      letter-spacing: 0.06em;
+    }
+
+    .run-status span {
+      white-space: nowrap;
+    }
+
+    .run-status .run-folder {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
     .screen {
       position: relative;
       z-index: 1;
       display: grid;
       grid-template-columns: 15.5rem minmax(0, 1fr) 22.5rem;
-      height: 100vh;
+      flex: 1;
+      min-height: 0;
+      height: auto;
     }
 
     .col {
@@ -132,7 +188,6 @@
       letter-spacing: 0.12em;
       font-size: 0.95rem;
       font-weight: 700;
-      text-shadow: 0 0 8px var(--glow);
     }
 
     .title, .exec-title {
@@ -153,7 +208,6 @@
       background: transparent;
       border: 1px solid var(--dim);
       cursor: pointer;
-      text-shadow: 0 0 6px var(--glow-soft);
     }
 
     #tabs button {
@@ -175,21 +229,31 @@
       padding-top: 1rem;
     }
 
+    .nav-foot .fold {
+      margin: 0.75rem 0 0;
+    }
+
     .status-line { margin: 0; letter-spacing: 0.08em; }
 
     .foot-row {
       display: flex;
-      align-items: flex-end;
+      align-items: center;
       justify-content: space-between;
       gap: 0.6rem;
-      margin-top: 0.75rem;
+      margin-top: 0;
+      flex-wrap: wrap;
     }
 
-    .robot {
-      margin: 0;
-      color: var(--dim);
-      text-shadow: none;
-      line-height: 1.15;
+    .hints-toggle {
+      min-width: 0;
+      padding: 0.28rem 0.45rem;
+      letter-spacing: 0.06em;
+    }
+
+    html[data-hints="off"] .hint,
+    html[data-hints="off"] .note,
+    html[data-hints="off"] .plot-note {
+      display: none;
     }
 
     .theme-slide {
@@ -215,8 +279,23 @@
       transition: left 120ms ease;
     }
 
-    html[data-theme="light"] .theme-knob { left: calc(2px + (100% - 6px) / 3 + 1px); }
-    html[data-theme="dark"] .theme-knob { left: calc(2px + 2 * ((100% - 6px) / 3 + 1px)); }
+    html[data-theme="light"] .theme-slide:not(.weight-slide) .theme-knob { left: calc(2px + (100% - 6px) / 3 + 1px); }
+    html[data-theme="dark"] .theme-slide:not(.weight-slide) .theme-knob { left: calc(2px + 2 * ((100% - 6px) / 3 + 1px)); }
+
+    html[data-font-weight="regular"] .weight-slide .theme-knob { left: 2px; }
+    html[data-font-weight="medium"] .weight-slide .theme-knob { left: calc(2px + (100% - 6px) / 3 + 1px); }
+    html[data-font-weight="bold"] .weight-slide .theme-knob { left: calc(2px + 2 * ((100% - 6px) / 3 + 1px)); }
+
+    .weight-mark {
+      font-family: "Ubuntu Mono", ui-monospace, monospace;
+      font-size: 1.05rem;
+      line-height: 1;
+      letter-spacing: 0;
+    }
+
+    .weight-mark.regular { font-weight: 400; }
+    .weight-mark.medium { font-weight: 500; }
+    .weight-mark.bold { font-weight: 700; }
 
     .theme-slide button {
       position: relative;
@@ -264,10 +343,14 @@
     }
 
     .group-label {
-      margin: 0.95rem 0 0.15rem;
+      margin: 1.2rem 0 0.45rem;
+      padding: 0 0 0.32rem;
+      width: 100%;
       color: var(--hot);
-      letter-spacing: 0.16em;
-      text-shadow: 0 0 8px var(--glow-soft);
+      font-size: 1.22rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      border-bottom: 1px solid var(--phosphor);
     }
 
     .terrain-grid {
@@ -288,9 +371,15 @@
       align-items: flex-end;
       justify-content: space-between;
       gap: 0.75rem;
+      font-size: 0.875rem;
+      font-weight: inherit;
+      letter-spacing: 0.06em;
     }
 
-    .column-head > span:first-child,
+    .column-head > span:first-child {
+      white-space: normal;
+    }
+
     .terrain-grid .row > .check {
       white-space: nowrap;
     }
@@ -298,7 +387,7 @@
     .ceiling-titles,
     .ceilings {
       display: grid;
-      grid-template-columns: repeat(var(--terrain-fields, 2), minmax(0, 7.6rem));
+      grid-template-columns: repeat(var(--terrain-fields, 2), minmax(0, 1fr));
       justify-content: end;
       align-items: end;
       gap: 0.4rem;
@@ -306,30 +395,43 @@
       width: 100%;
     }
 
+    .ceiling-titles {
+      font-size: 0.875rem;
+      font-weight: inherit;
+    }
+
     .ceiling-titles > span,
     .ceilings .stepper {
       width: 100%;
-      max-width: 7.6rem;
       min-width: 0;
     }
 
     .ceiling-titles > span {
+      font-size: inherit;
+      font-weight: inherit;
       letter-spacing: 0.06em;
       line-height: 1.25;
       text-align: right;
-      overflow-wrap: anywhere;
+      overflow-wrap: break-word;
+      word-break: normal;
     }
 
     .ceiling-titles .scale-title {
       display: flex;
+      flex-wrap: wrap;
       align-items: flex-end;
       justify-content: flex-end;
-      gap: 0.2rem;
+      gap: 0.15rem;
     }
 
     .ceiling-titles .scale-title > span {
+      flex: 1 1 100%;
       min-width: 0;
-      overflow-wrap: anywhere;
+      font-size: inherit;
+      font-weight: inherit;
+      overflow-wrap: break-word;
+      word-break: normal;
+      text-align: right;
     }
 
     .ceiling-titles .scale-title button {
@@ -343,7 +445,6 @@
 
     .ceilings input[type="number"] {
       width: 100%;
-      max-width: 7.6rem;
       min-width: 0;
     }
 
@@ -358,7 +459,7 @@
 
     .note {
       margin: 0.35rem 0 0.2rem;
-      color: var(--dim);
+      color: var(--muted);
       text-shadow: none;
     }
 
@@ -465,7 +566,7 @@
 
     .plot-note {
       margin: 0.45rem 0 0;
-      color: var(--dim);
+      color: var(--muted);
       text-shadow: none;
     }
 
@@ -515,7 +616,7 @@
 
     .hint, .fine {
       margin: 0.2rem 0 0;
-      color: var(--dim);
+      color: var(--muted);
       text-shadow: none;
       font-size: 0.78rem;
     }
@@ -538,7 +639,6 @@
       letter-spacing: 0.12em;
       font-size: 0.72rem;
       color: var(--hot);
-      text-shadow: 0 0 8px var(--glow-soft);
       white-space: nowrap;
     }
     .row.is-curriculum .stepper,
@@ -559,10 +659,48 @@
       border-top: 1px solid var(--line);
     }
 
-    .presets input, .presets select { width: 100%; }
+    .presets input { width: 100%; }
     .presets .fine { grid-column: 1 / -1; }
     .preset-actions { grid-column: 1 / -1; }
-    .preset-actions .text-btn, #preset-list { flex: 1; }
+    .preset-actions .text-btn { flex: 0 0 auto; }
+    .drop { position: relative; flex: 1; min-width: 0; }
+    .drop-toggle {
+      width: 100%;
+      text-align: left;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .drop-menu {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: calc(100% + 0.15rem);
+      z-index: 20;
+      max-height: 11rem;
+      overflow: auto;
+      border: 1px solid var(--line);
+      background: var(--field);
+    }
+    #preset-list {
+      top: auto;
+      bottom: calc(100% + 0.15rem);
+    }
+    .preset-empty { margin: 0; padding: 0.35rem 0.45rem; color: var(--muted); }
+    .preset-item {
+      display: block;
+      width: 100%;
+      text-align: left;
+      border: 0;
+      border-bottom: 1px solid var(--row-line-soft);
+      background: transparent;
+      color: inherit;
+      padding: 0.28rem 0.45rem;
+    }
+    .preset-item:last-child { border-bottom: 0; }
+    .preset-item[aria-selected="true"] { color: var(--select); }
+    .preset-item:hover, .preset-item:focus { color: var(--hot); }
+    #fields.is-preview { pointer-events: none; }
 
     .exec { gap: 0.15rem; min-width: 0; }
     .exec-body { overflow: auto; flex: 1; min-width: 0; padding-right: 0.2rem; }
@@ -628,7 +766,7 @@
     .dots { margin: 0.7rem 0 0.3rem; }
     .dots p { margin: 0.15rem 0; }
     .dot { color: var(--dim); }
-    .dot.on { color: var(--select); text-shadow: 0 0 8px var(--select-glow); }
+    .dot.on { color: var(--select); }
 
     canvas {
       width: 100%;
@@ -658,7 +796,7 @@
       padding: 0.35rem 0.45rem 0.45rem;
       overflow-x: hidden;
       overflow-y: auto;
-      color: var(--dim);
+      color: var(--muted);
       text-shadow: none;
       white-space: pre-wrap;
       overflow-wrap: break-word;
@@ -669,7 +807,12 @@
 
     :focus-visible { outline: 1px solid var(--select); outline-offset: 2px; }
 
-    .brightness-control {
+    .key-nav {
+      outline: 2px solid #ffffff;
+      outline-offset: 2px;
+    }
+
+    .brightness-control, .font-control {
       position: relative;
       z-index: 9;
       display: flex;
@@ -678,7 +821,8 @@
       margin-top: 0.55rem;
     }
 
-    .brightness-control input[type="range"] {
+    .brightness-control input[type="range"],
+    .font-control input[type="range"] {
       width: 100%;
       height: 1.15rem;
       margin: 0;
@@ -689,8 +833,62 @@
       cursor: pointer;
     }
 
+    .weight-control {
+      position: relative;
+      z-index: 9;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-top: 0.55rem;
+      letter-spacing: 0.06em;
+    }
+
+    .policy-picker { display: flex; flex-direction: column; gap: 0.2rem; letter-spacing: 0.06em; }
+    .policy-picker .drop { width: 100%; }
+    .policy-empty { margin: 0; padding: 0.35rem 0.45rem; color: var(--muted); }
+    .policy-run { border-bottom: 1px solid var(--row-line-soft); }
+    .policy-run:last-child { border-bottom: 0; }
+    .policy-run-head {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: stretch;
+    }
+    .policy-toggle, .policy-select, .policy-ckpt {
+      font: inherit;
+      color: var(--phosphor);
+      background: transparent;
+      border: 0;
+      cursor: pointer;
+      text-align: left;
+    }
+    .policy-toggle {
+      padding: 0.28rem 0.35rem;
+      color: var(--muted);
+    }
+    .policy-select, .policy-ckpt {
+      padding: 0.28rem 0.4rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .policy-run.is-selected > .policy-run-head,
+    .policy-ckpt.is-selected {
+      background: var(--select);
+      color: var(--ink);
+      text-shadow: none;
+    }
+    .policy-run.is-selected .policy-toggle,
+    .policy-run.is-selected .policy-select {
+      color: var(--ink);
+      text-shadow: none;
+    }
+    .policy-ckpts { display: flex; flex-direction: column; }
+    .policy-ckpt { padding-left: 1.55rem; }
+
     @media (max-width: 1080px) {
       body { overflow: auto; }
+      .page { height: auto; }
       .screen { height: auto; grid-template-columns: 1fr; }
       .col { border-right: 0; border-bottom: 1px solid var(--line); }
       .fields { max-height: 70vh; }
@@ -699,32 +897,62 @@
 </head>
 <body>
   <div class="dimmer" aria-hidden="true"></div>
+  <div class="page">
+  <header class="run-status" id="run-status" aria-live="polite">
+    <span id="status-state">STATE idle</span>
+    <span class="run-folder" id="status-folder">RUN —</span>
+    <span id="status-iter">ITER —</span>
+    <span id="status-pace">S/ITER —</span>
+    <span id="status-elapsed">ELAPSED —</span>
+    <span id="status-eta">ETA —</span>
+  </header>
   <div class="screen">
     <aside class="col">
       <p class="brand">WALTER TRAIN</p>
       <nav id="tabs" aria-label="Configuration"></nav>
       <div class="nav-foot">
         <p class="status-line" id="link-status">STATUS: ...</p>
-        <div class="foot-row">
-          <pre class="robot" aria-hidden="true">  [o]
- /| |\
-  / \</pre>
-          <div class="theme-slide" role="radiogroup" aria-label="Display style">
-            <span class="theme-knob" aria-hidden="true"></span>
-            <button type="button" role="radio" data-theme="green" aria-checked="true" aria-label="Green mode">
-              <span class="theme-mark"></span>
-            </button>
-            <button type="button" role="radio" data-theme="light" aria-checked="false" aria-label="Light mode">
-              <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
-            </button>
-            <button type="button" role="radio" data-theme="dark" aria-checked="false" aria-label="Dark mode">
-              <svg class="solid" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.2 2.2a5.2 5.2 0 1 0 3.6 8.8 4.4 4.4 0 0 1-3.6-8.8z"/></svg>
-            </button>
+        <details class="fold" id="settings-fold" open>
+          <summary>SETTINGS</summary>
+          <div class="stack">
+            <div class="foot-row">
+              <button class="text-btn hints-toggle" id="hints-toggle" type="button" aria-pressed="false">DISABLE HINTS</button>
+              <div class="theme-slide" role="radiogroup" aria-label="Display style">
+                <span class="theme-knob" aria-hidden="true"></span>
+                <button type="button" role="radio" data-theme="green" aria-checked="true" aria-label="Green mode">
+                  <span class="theme-mark"></span>
+                </button>
+                <button type="button" role="radio" data-theme="light" aria-checked="false" aria-label="Light mode">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+                </button>
+                <button type="button" role="radio" data-theme="dark" aria-checked="false" aria-label="Dark mode">
+                  <svg class="solid" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.2 2.2a5.2 5.2 0 1 0 3.6 8.8 4.4 4.4 0 0 1-3.6-8.8z"/></svg>
+                </button>
+              </div>
+            </div>
+            <label class="brightness-control">BRIGHTNESS
+              <input id="brightness" type="range" min="0" max="100" step="1" value="100" aria-label="Screen brightness">
+            </label>
+            <label class="font-control">FONT SCALE
+              <input id="font-scale" type="range" min="80" max="140" step="5" value="100" aria-label="Font scale">
+            </label>
+            <div class="weight-control">
+              FONT WEIGHT
+              <div class="theme-slide weight-slide" role="radiogroup" aria-label="Font weight">
+                <span class="theme-knob" aria-hidden="true"></span>
+                <button type="button" role="radio" data-font-weight="regular" aria-checked="true" aria-label="Regular weight">
+                  <span class="weight-mark regular">A</span>
+                </button>
+                <button type="button" role="radio" data-font-weight="medium" aria-checked="false" aria-label="Medium weight">
+                  <span class="weight-mark medium">A</span>
+                </button>
+                <button type="button" role="radio" data-font-weight="bold" aria-checked="false" aria-label="Bold weight">
+                  <span class="weight-mark bold">A</span>
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-        <label class="brightness-control">BRIGHTNESS
-          <input id="brightness" type="range" min="0" max="100" step="1" value="100" aria-label="Screen brightness">
-        </label>
+        </details>
       </div>
     </aside>
 
@@ -745,10 +973,13 @@
         <input id="preset-name" maxlength="75" placeholder="DATE AND RUN NAME" aria-label="Preset name" autocomplete="off">
         <div class="preset-actions">
           <button class="text-btn" id="preset-save" type="submit">SAVE</button>
-          <select id="preset-list" aria-label="Saved presets"></select>
+          <div class="drop" id="preset-drop">
+            <button class="text-btn drop-toggle" id="preset-toggle" type="button" aria-haspopup="listbox" aria-expanded="false">SELECT PRESET</button>
+            <div class="drop-menu" id="preset-list" role="listbox" aria-label="Saved presets" hidden></div>
+          </div>
           <button class="text-btn" id="preset-load" type="button">LOAD</button>
         </div>
-        <p class="fine">Blank uses today's date and the run name. Letters, numbers, _ and -. Saves this tab only.</p>
+        <p class="fine">Blank uses today's date and the run name. Letters, numbers, _ and -. Saves every config tab. Open the list and hover a name to preview it.</p>
       </form>
     </section>
 
@@ -759,9 +990,14 @@
           <label>RUN NAME
             <input id="run-name" maxlength="64" placeholder="AFTER TODAY'S DATE" autocomplete="off">
           </label>
-          <label>ACTIVE POLICY
-            <select id="checkpoint"></select>
-          </label>
+          <div class="policy-picker">
+            <span>ACTIVE POLICY</span>
+            <input id="checkpoint" type="hidden" value="">
+            <div class="drop" id="policy-drop">
+              <button class="text-btn drop-toggle" id="policy-toggle" type="button" aria-haspopup="listbox" aria-expanded="false">NO TEACHER CHECKPOINTS</button>
+              <div class="drop-menu" id="policy-list" role="listbox" aria-label="Active policy" hidden></div>
+            </div>
+          </div>
           <label>RENAME RUN
             <input id="rename-name" maxlength="64" autocomplete="off">
           </label>
@@ -821,37 +1057,59 @@
       </div>
     </section>
   </div>
+  </div>
   <script>
     const state = {
       tab: "rewards",
       values: null,
+      preview: null,
       schema: null,
-      presets: {},
+      presets: [],
+      presetName: "",
+      presetOpen: false,
+      policyOpen: false,
       runs: [],
       job: null,
       mode: "new",
+      expandedRuns: {},
     };
     let saveTimer = 0;
     let saving = false;
     let saveQueued = false;
+    let previewToken = 0;
+    const presetCache = {};
     let polling = false;
     let appearanceTimer = 0;
     let launchTimer = 0;
     let applyingFold = false;
+    const keyNav = {
+      active: false,
+      zone: "tabs",
+      index: 0,
+      editing: false,
+      snapshot: "",
+    };
     // Knee tumble starts at this raw action. Eight wheels make 28 pairs.
     const TUMBLE_THRESHOLD = 1;
     const WHEEL_PAIR_COUNT = 28;
 
+    /** Overlay currently drawn: a hovered preset, or the armed values. */
+    function shownValues() {
+      return state.preview || state.values;
+    }
+
     /** Spin threshold from the Simulation tab, or the code default. */
     function kneeTumbleThreshold() {
-      const sim = state.values && state.values.simulation;
+      const values = shownValues();
+      const sim = values && values.simulation;
       const value = sim ? Number(sim.knee_tumble_threshold) : TUMBLE_THRESHOLD;
       return Number.isFinite(value) ? value : TUMBLE_THRESHOLD;
     }
 
     /** True on the 10-D knee-velocity controller. */
     function isKneeVelocity() {
-      const sim = state.values && state.values.simulation;
+      const values = shownValues();
+      const sim = values && values.simulation;
       return Boolean(sim && sim.action_space === "knee_velocity");
     }
 
@@ -918,7 +1176,7 @@
         title: "BACKWARD PITCH",
         xLabel: "NOSE-UP PITCH (rad)",
         domain: [-0.5, Math.PI],
-        note: (p) => `weight × relu(pitch − ${formatTick(p.deadzone)})² while tumbling on stairs, the terrace, or a speed bump. Nose-down pitch is 0`,
+        note: (p) => `weight × relu(pitch − ${formatTick(p.deadzone)})² while tumbling on stairs, the terrace, a speed bump, or a barrier. Nose-down pitch is 0`,
         sample: (x, p) => {
           const excess = Math.max(x - (Number(p.deadzone) || 0), 0);
           return p.weight * excess * excess;
@@ -1008,7 +1266,7 @@
         title: "CLIMB PROGRESS",
         xLabel: "FORWARD SPEED (m/s)",
         domain: [0, 2],
-        note: (p) => `weight × (1 − exp(−speed / ${formatTick(p.speed)})). Ceils near the weight. On only while the tumble action is above ${formatTick(kneeTumbleThreshold())}. Needs a positive forward command on a bump, inverse stairs, the terrace, or cubes, and an upward step of at least ${formatTick(p.min_height)} m under the robot or one cell outside it. A drop stays at 0. Stairs down stay at 0`,
+        note: (p) => `weight × (1 − exp(−speed / ${formatTick(p.speed)})). Ceils near the weight. On only while the tumble action is above ${formatTick(kneeTumbleThreshold())}. Needs a positive forward command on a bump, a barrier, inverse stairs, the terrace, or cubes, and an upward step of at least ${formatTick(p.min_height)} m under the robot or one cell outside it. A drop stays at 0. Stairs down stay at 0`,
         sample: (x, p) => p.weight * (1 - Math.exp(-Math.max(x, 0) / Math.max(Number(p.speed) || 0, 1e-6))),
       },
       predictive_tumble: {
@@ -1072,6 +1330,13 @@
         note: "weight when body forward speed is below 0.1 m/s and the forward command is above 0.2 m/s. Otherwise 0",
         sample: (x, p) => (x < 0.1 ? p.weight : 0),
       },
+      reverse_hacking: {
+        title: "REVERSE HACKING",
+        xLabel: "HEADING SPEED (m/s)",
+        domain: [-1.5, 1.5],
+        note: "weight × reverse speed. This curve holds a forward command, so backward heading speed is the penalty and forward speed is 0. A reverse command flips the curve. A command near zero stays at 0",
+        sample: (x, p) => p.weight * Math.max(-x, 0),
+      },
       cost_of_transport: {
         title: "COST OF TRANSPORT",
         xLabel: "COST OF TRANSPORT",
@@ -1104,6 +1369,18 @@
       savePreset();
     });
     $("preset-load").addEventListener("click", loadPreset);
+    $("preset-toggle").addEventListener("click", (event) => {
+      event.stopPropagation();
+      setPolicyOpen(false);
+      setPresetOpen(!state.presetOpen);
+    });
+    $("preset-list").addEventListener("mouseleave", clearPresetPreview);
+    $("policy-toggle").addEventListener("click", (event) => {
+      event.stopPropagation();
+      setPresetOpen(false);
+      setPolicyOpen(!state.policyOpen);
+    });
+    document.addEventListener("click", closeOpenDrops);
     $("start").addEventListener("click", startTrain);
     $("play").addEventListener("click", startPlay);
     $("evaluate").addEventListener("click", startEval);
@@ -1112,26 +1389,39 @@
     $("rename").addEventListener("click", renameRun);
     $("mode-new").addEventListener("click", () => setMode("new"));
     $("mode-resume").addEventListener("click", () => setMode("resume"));
-    $("checkpoint").addEventListener("change", syncRename);
     $("run-name").addEventListener("input", rememberLaunch);
     $("run-name").addEventListener("change", saveLaunch);
     window.addEventListener("pagehide", saveLaunch);
-    document.querySelectorAll(".theme-slide button").forEach((button) => {
+    document.querySelectorAll(".theme-slide button[data-theme]").forEach((button) => {
       button.addEventListener("click", () => applyTheme(button.dataset.theme));
     });
     $("brightness").addEventListener("input", () => {
       applyBrightness($("brightness").value);
       rememberAppearance();
     });
+    $("font-scale").addEventListener("input", () => {
+      applyFontScale($("font-scale").value);
+      rememberAppearance();
+    });
+    document.querySelectorAll(".weight-slide button").forEach((button) => {
+      button.addEventListener("click", () => applyFontWeight(button.dataset.fontWeight));
+    });
+    $("hints-toggle").addEventListener("click", () => {
+      applyHints(document.documentElement.dataset.hints === "off");
+    });
     $("train-fold").addEventListener("toggle", () => {
+      if (!applyingFold) rememberAppearance();
+    });
+    $("settings-fold").addEventListener("toggle", () => {
       if (!applyingFold) rememberAppearance();
     });
     $("plot-close").addEventListener("click", closeRewardPlot);
     $("reward-plot").addEventListener("click", (event) => {
       if (event.target === $("reward-plot")) closeRewardPlot();
     });
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && state.plotTerm) closeRewardPlot();
+    document.addEventListener("keydown", handlePanelKeys);
+    document.addEventListener("mousedown", () => {
+      if (keyNav.active) clearKeyNav();
     });
     window.addEventListener("resize", () => {
       drawCurve();
@@ -1140,7 +1430,11 @@
     applyAppearance({
       theme: localStorage.getItem("walter-panel-theme"),
       brightness: localStorage.getItem("walter-panel-brightness"),
+      font_scale: localStorage.getItem("walter-panel-font-scale"),
+      font_weight: storedFontWeight(),
+      hints: localStorage.getItem("walter-panel-hints") !== "0",
       train_open: localStorage.getItem("walter-panel-train-open"),
+      settings_open: localStorage.getItem("walter-panel-settings-open"),
     }, false);
 
     init();
@@ -1150,7 +1444,7 @@
     function applyTheme(name, save) {
       const theme = name === "light" || name === "dark" ? name : "green";
       document.documentElement.dataset.theme = theme;
-      document.querySelectorAll(".theme-slide button").forEach((button) => {
+      document.querySelectorAll(".theme-slide button[data-theme]").forEach((button) => {
         button.setAttribute("aria-checked", button.dataset.theme === theme ? "true" : "false");
       });
       drawCurve();
@@ -1165,34 +1459,98 @@
       $("brightness").value = String(value);
     }
 
-    /** Open or close the training params. A missing value leaves the markup as it is. */
-    function applyTrainFold(open) {
+    /** Scale the page type from 80 to 140 percent. */
+    function applyFontScale(percent) {
+      const value = clampFontScale(percent);
+      document.documentElement.style.setProperty("--font-scale", String(value / 100));
+      $("font-scale").value = String(value);
+      drawCurve();
+      drawRewardPlot();
+    }
+
+    /** Set regular, medium, or bold body type. ``save`` writes the choice. */
+    function applyFontWeight(name, legacyBold, save) {
+      const weight = clampFontWeight(name, legacyBold);
+      document.documentElement.dataset.fontWeight = weight;
+      document.querySelectorAll(".weight-slide button").forEach((button) => {
+        button.setAttribute("aria-checked", button.dataset.fontWeight === weight ? "true" : "false");
+      });
+      if (save !== false) rememberAppearance();
+    }
+
+    /** Read the stored font weight, including the older bold flag. */
+    function storedFontWeight() {
+      return clampFontWeight(
+        localStorage.getItem("walter-panel-font-weight"),
+        localStorage.getItem("walter-panel-font-bold") === "1",
+      );
+    }
+
+    /** Keep a known font-weight name. An old bold flag maps to the last stop. */
+    function clampFontWeight(name, legacyBold) {
+      if (name === "medium" || name === "bold" || name === "regular") return name;
+      if (legacyBold === true || legacyBold === "1" || legacyBold === 1) return "bold";
+      return "regular";
+    }
+
+    /** Show or hide field hints and notes. ``save`` writes the choice. */
+    function applyHints(on, save) {
+      const shown = on !== false && on !== "0" && on !== 0;
+      document.documentElement.dataset.hints = shown ? "on" : "off";
+      $("hints-toggle").setAttribute("aria-pressed", shown ? "false" : "true");
+      $("hints-toggle").textContent = shown ? "DISABLE HINTS" : "ENABLE HINTS";
+      if (save !== false) rememberAppearance();
+    }
+
+    /** Open or close a details fold. A missing value leaves the markup as it is. */
+    function applyFold(id, open) {
       if (open == null || open === "") return;
       applyingFold = true;
-      $("train-fold").open = open === true || open === "1" || open === 1;
+      $(id).open = open === true || open === "1" || open === 1;
       applyingFold = false;
     }
 
-    /** Apply a saved theme, brightness, and training-params fold together. */
+    /** Apply a saved theme, brightness, font, hints, and fold states together. */
     function applyAppearance(appearance, save) {
       const look = appearance || {};
       applyTheme(look.theme, false);
       applyBrightness(look.brightness == null || look.brightness === "" ? 100 : look.brightness);
-      applyTrainFold(look.train_open);
+      applyFontScale(look.font_scale == null || look.font_scale === "" ? 100 : look.font_scale);
+      applyFontWeight(look.font_weight, look.font_bold, false);
+      applyHints(look.hints, false);
+      applyFold("train-fold", look.train_open);
+      applyFold("settings-fold", look.settings_open);
       if (save !== false) rememberAppearance();
     }
 
-    /** Keep the theme, brightness, and fold for the next time the panel opens. */
+    /** Keep the theme, brightness, font, hints, and folds for the next time the panel opens. */
     function rememberAppearance() {
       const theme = document.documentElement.dataset.theme || "green";
       const brightness = clampBrightness($("brightness").value);
+      const fontScale = clampFontScale($("font-scale").value);
+      const fontWeight = clampFontWeight(document.documentElement.dataset.fontWeight);
+      const hints = document.documentElement.dataset.hints !== "off";
       const trainOpen = $("train-fold").open;
+      const settingsOpen = $("settings-fold").open;
       localStorage.setItem("walter-panel-theme", theme);
       localStorage.setItem("walter-panel-brightness", String(brightness));
+      localStorage.setItem("walter-panel-font-scale", String(fontScale));
+      localStorage.setItem("walter-panel-font-weight", fontWeight);
+      localStorage.setItem("walter-panel-hints", hints ? "1" : "0");
+      localStorage.removeItem("walter-panel-font-bold");
       localStorage.setItem("walter-panel-train-open", trainOpen ? "1" : "0");
+      localStorage.setItem("walter-panel-settings-open", settingsOpen ? "1" : "0");
       clearTimeout(appearanceTimer);
       appearanceTimer = setTimeout(() => {
-        postJson("/api/appearance", { theme, brightness, train_open: trainOpen }).catch(() => {});
+        postJson("/api/appearance", {
+          theme,
+          brightness,
+          font_scale: fontScale,
+          font_weight: fontWeight,
+          hints,
+          train_open: trainOpen,
+          settings_open: settingsOpen,
+        }).catch(() => {});
       }, 150);
     }
 
@@ -1201,6 +1559,13 @@
       const value = Number(percent);
       if (!Number.isFinite(value)) return 100;
       return Math.min(100, Math.max(0, Math.round(value)));
+    }
+
+    /** Clamp a font-scale percent to the slider range. */
+    function clampFontScale(percent) {
+      const value = Number(percent);
+      if (!Number.isFinite(value)) return 100;
+      return Math.min(140, Math.max(80, Math.round(value)));
     }
 
     /** Load the schema, checkpoints, and the last armed overlay. */
@@ -1279,42 +1644,158 @@
       select.value = selected;
     }
 
-    /** List privileged-teacher checkpoints, newest run first. */
+    /** List privileged-teacher runs, newest first. Each run expands to its checkpoints. */
     function fillCheckpoints() {
-      const select = $("checkpoint");
-      const previous = select.value;
-      select.replaceChildren();
+      const list = $("policy-list");
+      const previous = $("checkpoint").value;
+      list.replaceChildren();
       const runs = state.runs.filter((run) => run.kind === "privileged_teacher");
       if (runs.length === 0) {
-        const empty = document.createElement("option");
-        empty.value = "";
+        const empty = document.createElement("p");
+        empty.className = "policy-empty";
         empty.textContent = "No teacher checkpoints";
-        select.append(empty);
-        $("rename-name").value = "";
+        list.append(empty);
+        setSelectedCheckpoint("", "", "");
+        paintPolicyToggle();
+        syncRename();
         return;
       }
+      const paths = [];
       for (const run of runs) {
-        const group = document.createElement("optgroup");
-        group.label = run.run;
-        for (const checkpoint of run.checkpoints) {
-          const option = document.createElement("option");
-          option.value = checkpoint.path;
-          option.textContent = "model_" + checkpoint.iteration;
-          option.dataset.dir = run.dir;
-          option.dataset.name = run.name;
-          group.append(option);
-        }
-        select.append(group);
+        for (const checkpoint of run.checkpoints) paths.push(checkpoint.path);
+        list.append(policyRunNode(run));
       }
-      const values = [...select.options].map((option) => option.value);
-      if (values.includes(previous)) select.value = previous;
+      const chosen = paths.includes(previous) ? previous : highestCheckpoint(runs[0]);
+      const owner = runForCheckpoint(runs, chosen) || runs[0];
+      setSelectedCheckpoint(chosen, owner.dir, owner.name);
+      paintPolicySelection();
       syncRename();
+      renderRunStatus(state.job || { state: "idle" });
+      setPolicyOpen(state.policyOpen);
+    }
+
+    /** Highest saved checkpoint for one run. Catalog lists highest first. */
+    function highestCheckpoint(run) {
+      return run.checkpoints[0] ? run.checkpoints[0].path : "";
+    }
+
+    /** Find the run that owns a checkpoint path. */
+    function runForCheckpoint(runs, path) {
+      return runs.find((run) => run.checkpoints.some((checkpoint) => checkpoint.path === path));
+    }
+
+    /** One expandable policy row and its checkpoint buttons. */
+    function policyRunNode(run) {
+      const wrap = document.createElement("div");
+      wrap.className = "policy-run";
+      wrap.dataset.dir = run.dir;
+      wrap.dataset.name = run.name;
+      const head = document.createElement("div");
+      head.className = "policy-run-head";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "policy-toggle";
+      const expanded = Boolean(state.expandedRuns[run.dir]);
+      toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+      toggle.setAttribute("aria-label", (expanded ? "Hide" : "Show") + " checkpoints for " + run.run);
+      toggle.textContent = expanded ? "▾" : "▸";
+      toggle.addEventListener("click", (event) => {
+        event.stopPropagation();
+        state.expandedRuns[run.dir] = !state.expandedRuns[run.dir];
+        fillCheckpoints();
+        setPolicyOpen(true);
+      });
+      const select = document.createElement("button");
+      select.type = "button";
+      select.className = "policy-select";
+      select.dataset.dir = run.dir;
+      select.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setSelectedCheckpoint(highestCheckpoint(run), run.dir, run.name);
+        paintPolicySelection();
+        syncRename();
+        renderRunStatus(state.job || { state: "idle" });
+      });
+      head.append(toggle, select);
+      wrap.append(head);
+      const ckpts = document.createElement("div");
+      ckpts.className = "policy-ckpts";
+      ckpts.hidden = !expanded;
+      for (const checkpoint of run.checkpoints) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "policy-ckpt";
+        button.dataset.path = checkpoint.path;
+        button.textContent = "model_" + checkpoint.iteration;
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          setSelectedCheckpoint(checkpoint.path, run.dir, run.name);
+          paintPolicySelection();
+          syncRename();
+          renderRunStatus(state.job || { state: "idle" });
+          setPolicyOpen(false);
+        });
+        ckpts.append(button);
+      }
+      wrap.append(ckpts);
+      return wrap;
+    }
+
+    /** Store the chosen checkpoint path and the run it belongs to. */
+    function setSelectedCheckpoint(path, dir, name) {
+      const input = $("checkpoint");
+      input.value = path || "";
+      input.dataset.dir = dir || "";
+      input.dataset.name = name || "";
+    }
+
+    /** Highlight the selected run and checkpoint, and label each run row. */
+    function paintPolicySelection() {
+      const selected = $("checkpoint").value;
+      const runs = state.runs.filter((run) => run.kind === "privileged_teacher");
+      document.querySelectorAll(".policy-run").forEach((wrap) => {
+        const run = runs.find((item) => item.dir === wrap.dataset.dir);
+        if (!run) return;
+        const owns = run.checkpoints.some((checkpoint) => checkpoint.path === selected);
+        wrap.classList.toggle("is-selected", owns);
+        const shown = owns
+          ? run.checkpoints.find((checkpoint) => checkpoint.path === selected)
+          : run.checkpoints[0];
+        const label = wrap.querySelector(".policy-select");
+        label.textContent = run.run + (shown ? "  model_" + shown.iteration : "");
+        wrap.querySelectorAll(".policy-ckpt").forEach((button) => {
+          button.classList.toggle("is-selected", button.dataset.path === selected);
+        });
+      });
+      paintPolicyToggle();
+    }
+
+    /** Closed Active policy label: run name and the chosen checkpoint. */
+    function paintPolicyToggle() {
+      const toggle = $("policy-toggle");
+      const path = $("checkpoint").value;
+      const runs = state.runs.filter((run) => run.kind === "privileged_teacher");
+      const owner = runForCheckpoint(runs, path);
+      if (!owner) {
+        toggle.textContent = runs.length ? "SELECT POLICY" : "NO TEACHER CHECKPOINTS";
+        toggle.disabled = runs.length === 0;
+        return;
+      }
+      const chosen = owner.checkpoints.find((checkpoint) => checkpoint.path === path);
+      toggle.disabled = false;
+      toggle.textContent = owner.run + (chosen ? "  model_" + chosen.iteration : "");
+    }
+
+    /** Open or close the Active policy menu. */
+    function setPolicyOpen(open) {
+      state.policyOpen = Boolean(open) && !$("policy-toggle").disabled;
+      $("policy-list").hidden = !state.policyOpen;
+      $("policy-toggle").setAttribute("aria-expanded", String(state.policyOpen));
     }
 
     /** Copy the selected run's folder name into the rename field. */
     function syncRename() {
-      const option = $("checkpoint").selectedOptions[0];
-      $("rename-name").value = option && option.dataset.name ? option.dataset.name : "";
+      $("rename-name").value = $("checkpoint").dataset.name || "";
     }
 
     /** Switch between a fresh run and a continued one. */
@@ -1342,6 +1823,7 @@
         });
         nav.append(button);
       });
+      restoreKeyNav();
     }
 
     /** Count fields on one tab that are not at the code default. */
@@ -1349,13 +1831,13 @@
       let count = 0;
       for (const field of state.schema.fields) {
         if (field.tab !== tab || field.kind === "note" || field.path.length === 0) continue;
-        const value = getPath(state.values, field.path);
+        const value = getPath(shownValues(), field.path);
         if (JSON.stringify(value) !== JSON.stringify(field.default)) count += 1;
       }
       return count;
     }
 
-    /** Title, fields, and the preset list for the open tab. */
+    /** Title, fields, and the whole-panel preset list. */
     function renderMiddle() {
       const tab = state.schema.tabs.find((item) => item.id === state.tab);
       $("config-title").textContent = "SUB-SYSTEM CONFIG: " + tab.label;
@@ -1367,16 +1849,20 @@
     function renderFields() {
       const root = $("fields");
       const fields = state.schema.fields.filter((field) => field.tab === state.tab);
+      root.classList.toggle("is-preview", Boolean(state.preview));
       root.replaceChildren();
       if (state.tab === "observations") {
         renderObservations(root, fields);
+        restoreKeyNav();
         return;
       }
       if (state.tab === "terrain") {
         renderTerrain(root, fields);
+        restoreKeyNav();
         return;
       }
       renderGrouped(root, fields);
+      restoreKeyNav();
     }
 
     /** Schema fields in order, with a heading each time the group changes. */
@@ -1428,15 +1914,16 @@
       }
     }
 
-    /** Give every terrain row the same label column and the same box widths. */
+    /** Size the label column to the longest terrain title. */
     function alignTerrainColumns(grid) {
       let widest = 0;
-      const head = grid.querySelector(".column-head > span:first-child");
-      if (head) widest = Math.max(widest, head.scrollWidth);
       for (const label of grid.querySelectorAll(".row > .check")) {
-        widest = Math.max(widest, label.scrollWidth);
+        const previous = label.style.width;
+        label.style.width = "max-content";
+        widest = Math.max(widest, label.getBoundingClientRect().width);
+        label.style.width = previous;
       }
-      grid.style.setProperty("--terrain-label", widest + "px");
+      grid.style.setProperty("--terrain-label", Math.ceil(widest) + "px");
     }
 
     /** Terrain-column title, reward-scale titles, then the two command ceilings. */
@@ -1472,7 +1959,7 @@
       remove.textContent = "X";
       remove.setAttribute("aria-label", "Remove " + label + " scale");
       remove.addEventListener("click", () => {
-        const copy = rewardScaleList(scaleField).filter((item) => item.reward !== reward);
+        const copy = armedRewardScaleList(scaleField).filter((item) => item.reward !== reward);
         setPath(state.values, scaleField.path, copy);
         changed();
         renderFields();
@@ -1489,7 +1976,7 @@
       label.className = "check";
       const box = document.createElement("input");
       box.type = "checkbox";
-      box.checked = Boolean(getPath(state.values, enabled.path));
+      box.checked = Boolean(getPath(shownValues(), enabled.path));
       box.addEventListener("change", () => {
         setPath(state.values, enabled.path, box.checked);
         changed();
@@ -1518,7 +2005,7 @@
       };
       const value = item.scales && item.scales[column] != null ? item.scales[column] : 0;
       return ceilingStepperValue(field, value, (next) => {
-        const copy = rewardScaleList(scaleField).map((entry) => ({
+        const copy = armedRewardScaleList(scaleField).map((entry) => ({
           reward: entry.reward,
           scales: { ...(entry.scales || {}) },
         }));
@@ -1556,7 +2043,7 @@
       button.disabled = available.length === 0;
       button.addEventListener("click", () => {
         if (!select.value) return;
-        const copy = rewardScaleList(scaleField).map((entry) => ({
+        const copy = armedRewardScaleList(scaleField).map((entry) => ({
           reward: entry.reward,
           scales: { ...(entry.scales || {}) },
         }));
@@ -1580,15 +2067,21 @@
       return labels;
     }
 
-    /** Current terrain reward-scale list. */
+    /** Terrain reward-scale list currently on screen. */
     function rewardScaleList(scaleField) {
+      if (!scaleField) return [];
+      return getPath(shownValues(), scaleField.path) || [];
+    }
+
+    /** Armed terrain reward-scale list, used when writing an edit. */
+    function armedRewardScaleList(scaleField) {
       if (!scaleField) return [];
       return getPath(state.values, scaleField.path) || [];
     }
 
     /** One terrain-column number, with no plus or minus buttons. */
     function ceilingStepper(field) {
-      return ceilingStepperValue(field, getPath(state.values, field.path), (value) => {
+      return ceilingStepperValue(field, getPath(shownValues(), field.path), (value) => {
         setPath(state.values, field.path, value);
       });
     }
@@ -1619,7 +2112,7 @@
         for (const id of termIds(fields, group)) {
           const members = fields.filter((field) => field.term === id);
           const enabled = members.find((field) => field.role === "enabled");
-          if (!getPath(state.values, enabled.path)) {
+          if (!getPath(shownValues(), enabled.path)) {
             disabled.push(enabled);
             continue;
           }
@@ -1658,7 +2151,7 @@
       label.className = "check";
       const box = document.createElement("input");
       box.type = "checkbox";
-      box.checked = Boolean(getPath(state.values, enabled.path));
+      box.checked = Boolean(getPath(shownValues(), enabled.path));
       box.addEventListener("change", () => {
         setPath(state.values, enabled.path, box.checked);
         changed();
@@ -1715,7 +2208,7 @@
       wrap.className = "stepper mini";
       const tag = document.createElement("span");
       tag.textContent = caption;
-      const input = numberInput(field, getPath(state.values, field.path));
+      const input = numberInput(field, getPath(shownValues(), field.path));
       const down = stepButton("-");
       const up = stepButton("+");
       bindStepper(input, [down, up], field, (value) => setPath(state.values, field.path, value));
@@ -1743,7 +2236,7 @@
       row.append(labelSpan(field.label));
       const select = document.createElement("select");
       select.setAttribute("aria-label", field.label);
-      const current = String(getPath(state.values, field.path) ?? "");
+      const current = String(getPath(shownValues(), field.path) ?? "");
       fillSelect(select, field.options || [], current);
       select.addEventListener("change", () => {
         setPath(state.values, field.path, select.value);
@@ -1774,7 +2267,7 @@
       const row = document.createElement("div");
       row.className = "row";
       row.append(labelSpan(field.label));
-      const on = Boolean(getPath(state.values, field.path));
+      const on = Boolean(getPath(shownValues(), field.path));
       const button = document.createElement("button");
       button.type = "button";
       button.className = "slide";
@@ -1803,7 +2296,7 @@
       row.className = "row check";
       const box = document.createElement("input");
       box.type = "checkbox";
-      box.checked = Boolean(getPath(state.values, field.path));
+      box.checked = Boolean(getPath(shownValues(), field.path));
       box.addEventListener("change", () => {
         setPath(state.values, field.path, box.checked);
         changed();
@@ -1824,7 +2317,7 @@
       if (overridden) actions.append(curriculumBadge());
       const term = rewardPlotTerm(field);
       if (term) actions.append(plotButton(term, field.label));
-      actions.append(stepper(field, getPath(state.values, field.path), (value) => {
+      actions.append(stepper(field, getPath(shownValues(), field.path), (value) => {
         setPath(state.values, field.path, value);
       }));
       row.append(actions);
@@ -1850,7 +2343,7 @@
     function isCurriculumTarget(path) {
       if (!path || !path.length) return false;
       const target = path.join(".");
-      const ramps = getPath(state.values, ["curriculum", "ramps"]) || [];
+      const ramps = getPath(shownValues(), ["curriculum", "ramps"]) || [];
       return ramps.some((item) => item && item.target === target);
     }
 
@@ -1897,7 +2390,7 @@
       row.append(labelSpan(field.label));
       const pair = document.createElement("div");
       pair.className = "pair";
-      const value = getPath(state.values, field.path);
+      const value = getPath(shownValues(), field.path);
       pair.append(stepper(field, value[0], (next) => writeRange(field, 0, next)));
       pair.append(stepper(field, value[1], (next) => writeRange(field, 1, next)));
       row.append(pair);
@@ -1907,7 +2400,7 @@
     /** Scheduled reward and hyperparam ramps, with add and remove. */
     function renderParamRamps(field) {
       const wrap = document.createElement("div");
-      const ramps = getPath(state.values, field.path) || [];
+      const ramps = getPath(shownValues(), field.path) || [];
       const catalog = rampTargetMap();
       if (ramps.length === 0) {
         const empty = document.createElement("p");
@@ -2005,7 +2498,7 @@
     function addParamRow(field, catalog) {
       const row = document.createElement("div");
       row.className = "add-row";
-      const used = new Set((getPath(state.values, field.path) || []).map((item) => item.target));
+      const used = new Set((getPath(shownValues(), field.path) || []).map((item) => item.target));
       const available = (state.schema.ramp_targets || []).filter((item) => !used.has(item.id));
       const select = document.createElement("select");
       select.setAttribute("aria-label", "Parameter to add to the curriculum");
@@ -2097,7 +2590,7 @@
       const block = document.createElement("div");
       block.className = "list-block";
       block.append(labelSpan(field.label));
-      const knots = getPath(state.values, field.path);
+      const knots = getPath(shownValues(), field.path);
       knots.forEach((pair, index) => {
         const row = document.createElement("div");
         row.className = "row";
@@ -2145,7 +2638,7 @@
       const block = document.createElement("div");
       block.className = "list-block";
       block.append(labelSpan(field.label));
-      const values = getPath(state.values, field.path);
+      const values = getPath(shownValues(), field.path);
       const grid = document.createElement("div");
       grid.className = field.kind === "float_list" ? "bump-grid" : "widths";
       values.forEach((value, index) => {
@@ -2252,6 +2745,7 @@
     function bindStepper(input, buttons, field, apply) {
       for (const button of buttons) {
         button.addEventListener("click", () => {
+          if (state.preview) return;
           const current = Number(input.value);
           const dir = Number(button.dataset.dir);
           const base = Number.isFinite(current) ? current : 0;
@@ -2262,6 +2756,7 @@
         });
       }
       input.addEventListener("input", () => {
+        if (state.preview) return;
         const parsed = Number(input.value);
         if (!Number.isFinite(parsed)) return;
         apply(field.kind === "int" || field.kind === "int_list" || field.whole ? Math.round(parsed) : parsed);
@@ -2269,6 +2764,7 @@
         drawRewardPlot();
       });
       input.addEventListener("blur", () => {
+        if (state.preview) return;
         const parsed = Number(input.value);
         const fallback = Array.isArray(field.default) ? 0 : Number(field.default);
         const next = clamp(Number.isFinite(parsed) ? parsed : fallback, field);
@@ -2333,6 +2829,7 @@
 
     /** Refresh the tab counts and queue a save. */
     function changed() {
+      if (state.preview) return;
       renderTabs();
       scheduleSave();
       drawRewardPlot();
@@ -2366,21 +2863,72 @@
       }
     }
 
-    /** Fill the preset menu for the open tab. */
+    /** Fill the whole-panel preset menu. */
     function fillPresets() {
-      const select = $("preset-list");
-      const names = state.presets[state.tab] || [];
-      select.replaceChildren();
-      const empty = document.createElement("option");
-      empty.value = "";
-      empty.textContent = names.length ? "SELECT PRESET" : "NO PRESETS";
-      select.append(empty);
-      for (const name of names) {
-        const option = document.createElement("option");
-        option.value = name;
-        option.textContent = name;
-        select.append(option);
+      const list = $("preset-list");
+      const names = Array.isArray(state.presets) ? state.presets : [];
+      list.replaceChildren();
+      paintPresetToggle();
+      if (!names.length) {
+        const empty = document.createElement("p");
+        empty.className = "preset-empty";
+        empty.textContent = "NO PRESETS";
+        list.append(empty);
+        setPresetOpen(false);
+        return;
       }
+      for (const name of names) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "preset-item";
+        button.textContent = name;
+        button.setAttribute("role", "option");
+        button.setAttribute("aria-selected", String(name === state.presetName));
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          state.presetName = name;
+          fillPresets();
+          setPresetOpen(false);
+        });
+        button.addEventListener("mouseenter", () => previewPreset(name));
+        list.append(button);
+      }
+      setPresetOpen(state.presetOpen);
+    }
+
+    /** Closed preset label: the chosen name, or a prompt. */
+    function paintPresetToggle() {
+      const names = Array.isArray(state.presets) ? state.presets : [];
+      const toggle = $("preset-toggle");
+      toggle.disabled = names.length === 0;
+      if (!names.length) {
+        toggle.textContent = "NO PRESETS";
+        return;
+      }
+      toggle.textContent = state.presetName || "SELECT PRESET";
+    }
+
+    /** Open or close the preset menu. Closing ends a hover preview. */
+    function setPresetOpen(open) {
+      const names = Array.isArray(state.presets) ? state.presets : [];
+      state.presetOpen = Boolean(open) && names.length > 0;
+      $("preset-list").hidden = !state.presetOpen;
+      $("preset-toggle").setAttribute("aria-expanded", String(state.presetOpen));
+      if (!state.presetOpen) clearPresetPreview();
+    }
+
+    /** Close either dropdown when the click lands outside it. */
+    function closeOpenDrops(event) {
+      if (event && $("preset-drop").contains(event.target)) {
+        setPolicyOpen(false);
+        return;
+      }
+      if (event && $("policy-drop").contains(event.target)) {
+        setPresetOpen(false);
+        return;
+      }
+      setPresetOpen(false);
+      setPolicyOpen(false);
     }
 
     /** Folder a train click would create: YYYY-MM-DD_name, or YYYY-MM-DD_HH-MM when the run name is blank. */
@@ -2396,47 +2944,84 @@
       return `${date}_${suffix}`;
     }
 
-    /** Store this tab. A blank name uses the folder a train click would create. */
+    /** Store every config tab. A blank name uses the folder a train click would create. */
     async function savePreset() {
       const typed = $("preset-name").value.trim();
       const name = typed || trainingFolderName($("run-name").value);
       try {
         const payload = await postJson("/api/presets", {
-          tab: state.tab,
           name,
           run_name: $("run-name").value.trim(),
           values: state.values,
         });
         state.values = payload.values;
         state.presets = payload.presets;
-        fillPresets();
         const saved = payload.name || name;
+        state.presetName = saved;
+        delete presetCache[saved];
+        fillPresets();
         $("preset-name").value = saved;
-        $("preset-list").value = saved;
         showError("");
       } catch (error) {
         showError(error.message);
       }
     }
 
-    /** Replace this tab with a saved preset. */
+    /** Replace every config tab with a saved preset. */
     async function loadPreset() {
-      const name = $("preset-list").value;
+      const name = state.presetName;
       if (!name) {
         showError("Choose a preset.");
         return;
       }
       try {
-        const payload = await postJson("/api/presets/load", { tab: state.tab, name });
+        clearPresetPreview();
+        const payload = await postJson("/api/presets/load", { name });
         state.values = payload.values;
         state.presets = payload.presets;
         renderTabs();
         renderFields();
         drawRewardPlot();
+        fillPresets();
         showError("");
       } catch (error) {
         showError(error.message);
       }
+    }
+
+    /** Show a preset's values without arming them. */
+    async function previewPreset(name) {
+      const token = ++previewToken;
+      try {
+        let overlay = presetCache[name];
+        if (!overlay) {
+          const payload = await getJson("/api/presets?name=" + encodeURIComponent(name));
+          overlay = payload.values;
+          presetCache[name] = overlay;
+        }
+        if (token !== previewToken) return;
+        state.preview = overlay;
+        if (document.activeElement && $("fields").contains(document.activeElement)) {
+          document.activeElement.blur();
+        }
+        renderTabs();
+        renderFields();
+        drawRewardPlot();
+        showError("");
+      } catch (error) {
+        if (token !== previewToken) return;
+        showError(error.message);
+      }
+    }
+
+    /** Restore the armed values after a preset hover. */
+    function clearPresetPreview() {
+      previewToken += 1;
+      if (!state.preview) return;
+      state.preview = null;
+      renderTabs();
+      renderFields();
+      drawRewardPlot();
     }
 
     /** Launch teacher training with the armed overlay. */
@@ -2516,14 +3101,14 @@
 
     /** Rename the run that owns the selected checkpoint. */
     async function renameRun() {
-      const option = $("checkpoint").selectedOptions[0];
-      if (!option || !option.dataset.dir) {
+      const dir = $("checkpoint").dataset.dir;
+      if (!dir) {
         showError("Choose a run.");
         return;
       }
       try {
         const payload = await postJson("/api/runs/rename", {
-          dir: option.dataset.dir,
+          dir,
           name: $("rename-name").value.trim(),
         });
         state.runs = payload.runs;
@@ -2591,6 +3176,7 @@
       $("train-dot").classList.toggle("on", trainOn || evaluating);
       $("view-dot").textContent = viewOn ? "● VISUALIZER ON" : "● VISUALIZER OFF";
       $("view-dot").classList.toggle("on", viewOn);
+      renderRunStatus(job);
       const lines = job.lines || [];
       const iteration = iterationLabel(job);
       $("log-iter").hidden = !iteration;
@@ -2609,6 +3195,7 @@
         link.hidden = true;
       }
       drawCurve();
+      restoreKeyNav();
     }
 
     /** Open the square plot for one reward weight. */
@@ -2629,7 +3216,8 @@
     function drawRewardPlot() {
       const spec = REWARD_PLOTS[state.plotTerm];
       if (!spec || !state.values || $("reward-plot").hidden) return;
-      const params = state.values.rewards[state.plotTerm] || {};
+      const values = shownValues();
+      const params = (values && values.rewards && values.rewards[state.plotTerm]) || {};
       $("plot-title").textContent = spec.title;
       $("plot-note").textContent = typeof spec.note === "function" ? spec.note(params) : spec.note;
       $("plot-canvas").setAttribute("aria-label", "Reward per step versus " + plotAxisLabel(spec));
@@ -2848,6 +3436,43 @@
       context.stroke();
     }
 
+    /** Fill the pinned header from the polled job and the selected run. */
+    function renderRunStatus(job) {
+      $("status-state").textContent = "STATE " + displayJobState(job);
+      $("status-folder").textContent = "RUN " + statusFolder(job);
+      $("status-folder").title = job.log_dir || selectedRunDir() || "";
+      const current = job.train_iter;
+      const total = job.train_total;
+      $("status-iter").textContent = current == null || current === ""
+        ? "ITER —"
+        : (total != null && total !== "" ? `ITER ${current} / ${total}` : `ITER ${current}`);
+      $("status-pace").textContent = job.iter_time_s == null || job.iter_time_s === ""
+        ? "S/ITER —"
+        : `S/ITER ${Number(job.iter_time_s).toFixed(2)}`;
+      $("status-elapsed").textContent = "ELAPSED " + (job.elapsed || "—");
+      $("status-eta").textContent = "ETA " + (job.eta || "—");
+    }
+
+    /** Map the backend job onto the header labels. */
+    function displayJobState(job) {
+      if (!job || job.state === "idle" || !job.state) return "idle";
+      if (job.state === "running") return job.kind === "train" ? "training" : "playing";
+      return job.state;
+    }
+
+    /** Run folder name from the live job, or from the selected checkpoint. */
+    function statusFolder(job) {
+      const raw = (job && job.log_dir) || selectedRunDir();
+      if (!raw) return "—";
+      const parts = String(raw).replace(/\\/g, "/").split("/").filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : raw;
+    }
+
+    /** Directory of the selected checkpoint, if one is chosen. */
+    function selectedRunDir() {
+      return $("checkpoint").dataset.dir || "";
+    }
+
     /** The newest ``Learning iteration X/Y`` line, kept above the scrolling log. */
     function iterationLabel(job) {
       let current = job.train_iter;
@@ -2882,6 +3507,198 @@
         }
       }
       return found;
+    }
+
+    /** Arrow keys and Enter move a white outline through tabs, fields, and run buttons. */
+    function handlePanelKeys(event) {
+      if (event.key === "Escape") {
+        if (state.plotTerm) closeRewardPlot();
+        if (state.presetOpen || state.policyOpen) {
+          event.preventDefault();
+          closeOpenDrops();
+        }
+        if (keyNav.active) {
+          event.preventDefault();
+          clearKeyNav();
+        }
+        return;
+      }
+      if (keyNav.editing) {
+        handleKeyEdit(event);
+        return;
+      }
+      if (!isNavKey(event.key)) return;
+      if (event.target && event.target.closest("input, select, textarea") && !keyNav.active) return;
+      event.preventDefault();
+      if (!keyNav.active) {
+        startKeyNav();
+        return;
+      }
+      moveKeyNav(event.key);
+    }
+
+    /** True for the keys that drive the outline. */
+    function isNavKey(key) {
+      return key === "ArrowUp" || key === "ArrowDown" || key === "ArrowLeft" || key === "ArrowRight" || key === "Enter";
+    }
+
+    /** First arrow press outlines the current left-hand tab. */
+    function startKeyNav() {
+      keyNav.active = true;
+      keyNav.zone = "tabs";
+      keyNav.editing = false;
+      const tabs = tabNavItems();
+      const selected = tabs.findIndex((button) => button.getAttribute("aria-selected") === "true");
+      keyNav.index = selected < 0 ? 0 : selected;
+      paintKeyNav();
+    }
+
+    /** Drop the outline and leave any in-progress edit. */
+    function clearKeyNav() {
+      if (keyNav.editing) cancelKeyEdit();
+      keyNav.active = false;
+      keyNav.editing = false;
+      document.querySelectorAll(".key-nav").forEach((node) => node.classList.remove("key-nav"));
+      if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+    }
+
+    /** Move the outline, change columns, or activate the outlined control. */
+    function moveKeyNav(key) {
+      if (key === "ArrowRight") {
+        enterKeyZone(keyNav.zone === "tabs" ? "fields" : "actions");
+        return;
+      }
+      if (key === "ArrowLeft") {
+        enterKeyZone(keyNav.zone === "actions" ? "fields" : "tabs");
+        return;
+      }
+      if (key === "Enter") {
+        activateKeyNav();
+        return;
+      }
+      const items = keyNavItems();
+      if (!items.length) return;
+      const delta = key === "ArrowDown" ? 1 : -1;
+      keyNav.index = Math.min(items.length - 1, Math.max(0, keyNav.index + delta));
+      paintKeyNav();
+    }
+
+    /** Switch columns and outline the first live control there. */
+    function enterKeyZone(zone) {
+      keyNav.zone = zone;
+      keyNav.index = 0;
+      if (zone === "tabs") {
+        const selected = tabNavItems().findIndex((button) => button.getAttribute("aria-selected") === "true");
+        keyNav.index = selected < 0 ? 0 : selected;
+      }
+      paintKeyNav();
+    }
+
+    /** Enter selects a tab, edits a field, or presses a button. */
+    function activateKeyNav() {
+      const item = keyNavItems()[keyNav.index];
+      if (!item) return;
+      if (keyNav.zone === "tabs") {
+        item.click();
+        return;
+      }
+      if (item.matches("input[type='number'], input[type='text'], select")) {
+        beginKeyEdit(item);
+        return;
+      }
+      item.click();
+    }
+
+    /** Focus a field so the next keys type a new value. */
+    function beginKeyEdit(item) {
+      keyNav.editing = true;
+      keyNav.snapshot = item.value;
+      item.classList.add("key-nav");
+      item.focus();
+      if (item.select) item.select();
+    }
+
+    /** Enter saves the typed value. Escape is handled before this. */
+    function handleKeyEdit(event) {
+      if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        if (event.target && event.target.matches("select")) return;
+        event.preventDefault();
+        return;
+      }
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      finishKeyEdit();
+    }
+
+    /** Commit the focused field and return to outline-only selection. */
+    function finishKeyEdit() {
+      const item = keyNavItems()[keyNav.index];
+      keyNav.editing = false;
+      if (item) {
+        item.dispatchEvent(new Event("change", { bubbles: true }));
+        item.blur();
+      }
+      paintKeyNav();
+    }
+
+    /** Put back the value from before Enter started the edit. */
+    function cancelKeyEdit() {
+      const item = keyNavItems()[keyNav.index];
+      keyNav.editing = false;
+      if (!item) return;
+      item.value = keyNav.snapshot;
+      item.dispatchEvent(new Event("input", { bubbles: true }));
+      item.blur();
+    }
+
+    /** Reapply the outline after a redraw, keeping the same slot when it still exists. */
+    function restoreKeyNav() {
+      if (!keyNav.active || keyNav.editing) return;
+      const items = keyNavItems();
+      if (!items.length) {
+        keyNav.index = 0;
+        return;
+      }
+      keyNav.index = Math.min(keyNav.index, items.length - 1);
+      paintKeyNav();
+    }
+
+    /** Draw the white outline on the current item and scroll it into view. */
+    function paintKeyNav() {
+      document.querySelectorAll(".key-nav").forEach((node) => node.classList.remove("key-nav"));
+      if (!keyNav.active) return;
+      const item = keyNavItems()[keyNav.index];
+      if (!item) return;
+      item.classList.add("key-nav");
+      item.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+
+    /** Controls in the active column. */
+    function keyNavItems() {
+      if (keyNav.zone === "fields") return fieldNavItems();
+      if (keyNav.zone === "actions") return actionNavItems();
+      return tabNavItems();
+    }
+
+    /** Left-hand subsystem buttons. */
+    function tabNavItems() {
+      return [...$("tabs").querySelectorAll("button")];
+    }
+
+    /** Middle-column fields, including presets. */
+    function fieldNavItems() {
+      const nodes = [
+        ...$("fields").querySelectorAll("input, select, button"),
+        ...$("preset-form").querySelectorAll("input, select, button"),
+      ];
+      return nodes.filter((node) => !node.disabled && !node.dataset.dir && !node.closest("[hidden]"));
+    }
+
+    /** Start, play, evaluate, debug, and abort. */
+    function actionNavItems() {
+      return ["start", "play", "evaluate", "debug", "abort"]
+        .map((id) => $(id))
+        .filter((button) => !button.disabled);
     }
 
     /** Show a short error, or clear it. */

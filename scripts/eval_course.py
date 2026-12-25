@@ -1,7 +1,7 @@
 """Record a course clip of a trained checkpoint.
 
-The clip is at most 15 seconds. It is written under ``eval_vids`` in the
-checkpoint's log folder.
+The clip is at most 20 seconds and shows five robots on the lane. It is
+written under ``eval_vids`` in the checkpoint's log folder.
 
   python scripts/eval_course.py --checkpoint logs/rsl_rl/.../model_500.pt
 """
@@ -31,8 +31,15 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
 _MAX_CLIP_S = 20.0
 _VIDEO_WIDTH = 640
 _VIDEO_HEIGHT = 480
-# Course play mode sits at 6 m. Three quarters of that is a 25% zoom in.
-_CAMERA_DISTANCE_M = 4.5
+_CLIP_ENVS = 5
+# Five robots at 1 m sit on y = 1..5 of the 6 m lane, clear of both edges.
+_CLIP_SPACING_M = 1.0
+# Side view of one robot used 4.5 m. The pack needs a longer pull-back.
+# Azimuth 90 is the original side-on view. Elevation stays at -25 so the
+# row across the lane still reads from above.
+_CAMERA_DISTANCE_M = 8.0
+_CAMERA_AZIMUTH_DEG = 90.0
+_CAMERA_ELEVATION_DEG = -25.0
 
 
 def main() -> None:
@@ -54,7 +61,7 @@ def record_course_video(
   seconds: float = _MAX_CLIP_S,
   output_dir: Path | None = None,
 ) -> Path:
-  """Roll ``checkpoint`` on the course and write an mp4 of at most 15 seconds."""
+  """Roll ``checkpoint`` on the course and write an mp4 of at most 20 seconds."""
   checkpoint = _require_checkpoint(checkpoint)
   seconds = _clip_seconds(seconds)
   env, policy, runner = _open_course(checkpoint, device)
@@ -72,7 +79,7 @@ def _open_course(
   checkpoint: Path,
   device: str,
 ) -> tuple[ManagerBasedRlEnv, CheckpointPolicy, OnPolicyRunner]:
-  """Build a one-env course scene and load the checkpoint onto it."""
+  """Build a five-robot course scene and load the checkpoint onto it."""
   if not is_privileged_teacher_checkpoint(checkpoint):
     raise SystemExit(
       "Course eval loads a walter_fs_privileged_teacher checkpoint. "
@@ -95,6 +102,7 @@ def _privileged_course(
   )
   install_checkpoint_policy(cfg, agent_cfg, checkpoint)
   env = ManagerBasedRlEnv(cfg, device=device, render_mode="rgb_array")
+  _spread_clip_origins(env)
   wrapped = RslRlVecEnvWrapper(env, clip_actions=agent_cfg["clip_actions"])
   return env, wrapped, agent_cfg
 
@@ -114,23 +122,41 @@ def _load_policy(
 
 
 def _prepare_clip(cfg: ManagerBasedRlEnvCfg) -> None:
-  """One env, no mid-clip reset, camera following the torso.
+  """Five robots, no mid-clip reset, camera following the middle torso.
 
   Debug drawings (the cyan scan and command arrows) stay out of the clip.
   Shadows stay off: MuJoCo's shadow map paints a striped triangle on the
   floor and scratch lines across the wave when the course is larger than
   the shadow frustum.
   """
-  cfg.scene.num_envs = 1
+  cfg.scene.num_envs = _CLIP_ENVS
+  cfg.events.pop("randomize_terrain", None)
   cfg.terminations.clear()
   _hide_debug_drawings(cfg)
   cfg.viewer.origin_type = ViewerConfig.OriginType.ASSET_BODY
   cfg.viewer.entity_name = "robot"
   cfg.viewer.body_name = "back_torso"
+  cfg.viewer.env_idx = _CLIP_ENVS // 2
+  cfg.viewer.max_extra_envs = _CLIP_ENVS - 1
   cfg.viewer.distance = _CAMERA_DISTANCE_M
+  cfg.viewer.azimuth = _CAMERA_AZIMUTH_DEG
+  cfg.viewer.elevation = _CAMERA_ELEVATION_DEG
   cfg.viewer.enable_shadows = False
   cfg.viewer.width = _VIDEO_WIDTH
   cfg.viewer.height = _VIDEO_HEIGHT
+
+
+def _spread_clip_origins(env: ManagerBasedRlEnv) -> None:
+  """Offset each env origin along y so the robots share the lane in a row.
+
+  The course is one tile, so every env starts on the same spawn. Parallel
+  worlds do not collide, and the renderer draws the extra robots onto that
+  one lane. ``randomize_terrain`` is off so a reset cannot snap them back.
+  """
+  origins = env.scene.env_origins
+  center = (origins.shape[0] - 1) / 2.0
+  index = torch.arange(origins.shape[0], device=origins.device, dtype=origins.dtype)
+  origins[:, 1] += (index - center) * _CLIP_SPACING_M
 
 
 def _hide_debug_drawings(cfg: ManagerBasedRlEnvCfg) -> None:

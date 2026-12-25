@@ -59,6 +59,7 @@ from walter_rl.tasks.velocity.config.walter_fs.action_spaces import (
 from walter_rl.tasks.velocity.mdp.velocity_command import walter_twist_cfg
 from walter_rl.tasks.velocity.mdp.wheel_lock import SideCoupledWheelVelocityActionCfg
 from walter_rl.tasks.velocity.mdp.course import course_generator_cfg
+from walter_rl.tasks.velocity.mdp.barriers import BarrierCfg
 from walter_rl.tasks.velocity.mdp.speed_bump import BoxSpeedBumpCfg, HfSpeedBumpRoundCfg
 from walter_rl.tasks.velocity.mdp.terrace_stairs import TerraceStairsCfg
 from walter_rl.assets.walter_fs.walter_constants import (
@@ -111,6 +112,7 @@ from walter_rl.tasks.velocity.mdp import (
   orientation_error,
   physics_parameters,
   predictive_tumble,
+  reverse_hacking,
   shin_level,
   stand_still,
   stuck,
@@ -179,6 +181,8 @@ TEACHER_TUMBLE_WHEEL_SPEED_WEIGHT = -0.5
 # Sum of absolute actions while linear and yaw commands are both zero.
 TEACHER_STAND_STILL_WEIGHT = -0.1
 TEACHER_STUCK_WEIGHT = -10.0  # 1 while commanded forward and barely moving.
+# Ground speed along the heading that opposes the forward command, in m/s.
+TEACHER_REVERSE_HACKING_WEIGHT = -2.0
 
 # Kernel widths (not reward weights).
 _LIN_VEL_STD = math.sqrt(0.25)
@@ -826,10 +830,11 @@ def _switch_to_flat_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
   cfg.terminations.pop("out_of_terrain_bounds", None)
 
 
-# Privileged height scan, in the back_torso frame. The waist is 0.164942 m
-# forward of that origin. The front collision box runs from that waist to
-# the nose, so its center is halfway to _FRONT_FACE_X. The grid stays on
-# that center for every length: a longer scan reaches farther ahead and behind.
+# Privileged height scan, yaw-aligned on the back torso. The waist is
+# 0.164942 m forward of that origin. The front collision box runs from that
+# waist to the nose, so its center is halfway to _FRONT_FACE_X. The grid
+# stays on that center for every length: a longer scan reaches farther
+# ahead and behind.
 _WAIST_FROM_ROOT_X = 0.164942
 _FRONT_BODY_CENTER_X = _WAIST_FROM_ROOT_X + _FRONT_FACE_X / 2
 _TEACHER_SCAN_RESOLUTION = 0.05
@@ -837,6 +842,11 @@ _TEACHER_SCAN_WIDTH = 0.6
 _TEACHER_SCAN_LENGTH = 1.3
 _TEACHER_SCAN_SIZE = (_TEACHER_SCAN_LENGTH, _TEACHER_SCAN_WIDTH)
 _TEACHER_SCAN_OFFSET = (_FRONT_BODY_CENTER_X, 0.0)
+# Rays start this far above the torso, along yaw Z. A body-fixed mast would
+# swing the grid across the ground when the torso pitches or rolls.
+_TEACHER_SCAN_ORIGIN_Z = 0.6
+# Previous 2.0 m reach, plus the raised origin, so the rays still hit the floor.
+_TEACHER_SCAN_MAX_DISTANCE = 2.0 + _TEACHER_SCAN_ORIGIN_Z
 # The 1.0 m by 0.6 m grid from before the scan grew to 1.3 m. Checkpoints
 # from that run have a 298-wide privileged encoder and cannot see the new rays.
 _LEGACY_SCAN_SIZE = (1.0, 0.6)
@@ -850,6 +860,8 @@ TEACHER_WAVE_SCALE_M = 1.9
 # Bump height in wheel radii. Row 0 is 0.5 R. Row 2 is 1 R, where a wheel
 # can no longer roll the crest, and later rows keep climbing.
 TEACHER_BUMP_HEIGHT_R = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75)
+# Barrier height in meters. One box per row, 1 m deep along the drive direction.
+TEACHER_BARRIER_HEIGHT_M = (0.06, 0.09, 0.12, 0.15, 0.18, 0.21, 0.24, 0.27, 0.30, 0.33)
 _TEACHER_FRICTION = (0.4, 1.2)
 _TEACHER_MASS_SCALE = (0.8, 1.2)
 _TEACHER_EFFORT_SCALE = (0.8, 1.2)
@@ -943,7 +955,7 @@ def _install_teacher_terrain(cfg: ManagerBasedRlEnvCfg) -> None:
     size=_TEACHER_TILE_SIZE,
     border_width=20.0,
     num_rows=_TEACHER_ROWS,
-    num_cols=9,
+    num_cols=10,
     curriculum=True,
     sub_terrains=_teacher_sub_terrains(),
     add_lights=True,
@@ -968,7 +980,7 @@ def _install_velocity_ceilings(cfg: ManagerBasedRlEnvCfg) -> None:
 
 
 def _teacher_sub_terrains() -> dict:
-  """Flat, waves, both speed bumps, stairs, the terrace, and the rough-training cubes."""
+  """Flat, waves, bumps, barriers, stairs, the terrace, rough, and cubes."""
   rough = replace(random_rough(proportion=1.0), scale_with_difficulty=True)
   return {
     "flat": flat(proportion=1.0),
@@ -999,6 +1011,11 @@ def _teacher_sub_terrains() -> dict:
     ),
     "random_rough": rough,
     "random_grid": _teacher_cube_grid(),
+    "barriers": BarrierCfg(
+      proportion=1.0,
+      terrain_name="barriers",
+      height_m=TEACHER_BARRIER_HEIGHT_M,
+    ),
   }
 
 
@@ -1056,11 +1073,7 @@ def apply_checkpoint_height_scan(
   privileged_dim = _encoder_privileged_dim(checkpoint)
   size, offset = _scan_layout_for_dim(privileged_dim)
   sensor = _privileged_scan_sensor(cfg)
-  sensor.pattern = GridPatternCfg(
-    size=size,
-    resolution=_TEACHER_SCAN_RESOLUTION,
-    offset=offset,
-  )
+  sensor.pattern = _teacher_scan_pattern(size, offset)
   if size != _TEACHER_SCAN_SIZE:
     print(
       "[INFO] Checkpoint height scan is 1.0 m by 0.6 m. "
@@ -1096,11 +1109,7 @@ def _scan_ray_count(
   offset: tuple[float, float],
 ) -> int:
   """How many rays ``GridPatternCfg`` emits for this size and offset."""
-  pattern = GridPatternCfg(
-    size=size,
-    resolution=_TEACHER_SCAN_RESOLUTION,
-    offset=offset,
-  )
+  pattern = _teacher_scan_pattern(size, offset)
   rays, _directions = pattern.generate_rays(None, "cpu")
   return int(rays.shape[0])
 
@@ -1114,18 +1123,32 @@ def _privileged_scan_sensor(cfg: ManagerBasedRlEnvCfg) -> RayCastSensorCfg:
   raise SystemExit("Privileged teacher config has no height scan.")
 
 
+def _teacher_scan_pattern(
+  size: tuple[float, float],
+  offset: tuple[float, float],
+  resolution: float = _TEACHER_SCAN_RESOLUTION,
+) -> GridPatternCfg:
+  """Yaw-aligned grid on the torso, with rays lifted by ``_TEACHER_SCAN_ORIGIN_Z``."""
+  return GridPatternCfg(
+    size=size,
+    resolution=resolution,
+    offset=offset,
+    offset_z=_TEACHER_SCAN_ORIGIN_Z,
+  )
+
+
 def _privileged_height_scan() -> RayCastSensorCfg:
-  """Yaw-aligned scan on the back torso, centered on the front body."""
+  """Yaw-aligned scan on the back torso, centered on the front body.
+
+  Ray origins sit ``_TEACHER_SCAN_ORIGIN_Z`` above the torso along yaw Z,
+  so a tall bump is hit from above and pitch does not slide the grid.
+  """
   return RayCastSensorCfg(
     name="privileged_height_scan",
     frame=ObjRef(type="body", name="back_torso", entity="robot"),
     ray_alignment="yaw",
-    pattern=GridPatternCfg(
-      size=_TEACHER_SCAN_SIZE,
-      resolution=_TEACHER_SCAN_RESOLUTION,
-      offset=_TEACHER_SCAN_OFFSET,
-    ),
-    max_distance=2.0,
+    pattern=_teacher_scan_pattern(_TEACHER_SCAN_SIZE, _TEACHER_SCAN_OFFSET),
+    max_distance=_TEACHER_SCAN_MAX_DISTANCE,
     exclude_parent_body=True,
     include_geom_groups=(0,),
     debug_vis=True,
@@ -1510,6 +1533,11 @@ def _install_teacher_rewards(cfg: ManagerBasedRlEnvCfg) -> None:
       func=stuck,
       weight=TEACHER_STUCK_WEIGHT,
       params={"command_name": "twist"},
+    ),
+    "reverse_hacking": RewardTermCfg(
+      func=reverse_hacking,
+      weight=TEACHER_REVERSE_HACKING_WEIGHT,
+      params={"command_name": "twist", "asset_cfg": robot},
     ),
   }
   cfg.metrics = {

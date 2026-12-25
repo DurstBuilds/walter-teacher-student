@@ -34,17 +34,18 @@ _WHEEL_RADIUS_M = 0.11
 _ACTUATED_JOINT_PATTERNS = (r".*_hip", r".*_knee", r".*_axle[12]", "waist")
 _WHEEL_JOINT_PATTERN = r".*_axle[12]"
 _WHEEL_CONTACT_ATTR = "wheel_contact"
-# Stairs, the terrace, and both speed-bump columns. Flat, waves, rough, and cubes pay nothing.
+# Stairs, the terrace, barriers, and both speed-bump columns. Flat, waves, rough, and cubes pay nothing.
 _CLIMB_COLUMNS = frozenset({
   "speed_bump_round",
   "speed_bump_square",
+  "barriers",
   "pyramid_stairs",
   "pyramid_stairs_inv",
   "terrace_stairs",
 })
-# Climb progress pays on bumps, inverse stairs (tumbling up), the terrace, and
-# the cube field. Pyramid stairs are a descent, so driving down them pays
-# nothing. Flat, waves, and rough do not.
+# Climb progress pays on bumps, barriers, inverse stairs (tumbling up), the
+# terrace, and the cube field. Pyramid stairs are a descent, so driving down
+# them pays nothing. Flat, waves, and rough do not.
 _PROGRESS_COLUMNS = (_CLIMB_COLUMNS - {"pyramid_stairs"}) | {"random_grid"}
 # Wave crests look tall in the scan. Flat tumble ignores the scan on this column.
 _WAVE_COLUMNS = frozenset({"wave"})
@@ -227,7 +228,7 @@ def tumble_climb(
 ) -> torch.Tensor:
   """Capped raw tumble action while a forward command is stalled on a climb.
 
-  Stairs, the terrace, and both speed-bump columns qualify. The return is the raw tumble
+  Stairs, the terrace, barriers, and both speed-bump columns qualify. The return is the raw tumble
   action, limited to the tumble threshold, so the bonus grows until the
   knees are about to spin and then stops. A negative action still counts:
   that is what walks the mean up from the dead zone. Flat ground, waves, a
@@ -293,8 +294,8 @@ def climb_progress(
   command must be positive. The raw tumble action must be above the knee
   tumble threshold installed on ``knee_tumble``, which the Simulation tab
   writes. Coasting after the action falls through that threshold does not
-  count. The column must be a speed bump, inverse stairs, the terrace, or
-  the cube field.
+  count. The column must be a speed bump, a barrier, inverse stairs, the terrace,
+  or the cube field.
   Pyramid stairs, which the robot drives down, return 0. An upward step counts
   only when a forward-adjacent ray pair under the robot, or one scan cell
   outside that planform, rises by at least ``min_height``, one wheel radius
@@ -398,6 +399,28 @@ def stuck(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
   forward = actual_linear_velocity(env)
   active = (command[:, 0] > _STUCK_COMMAND_MIN) & (forward < _STUCK_SPEED_MAX)
   return active.to(dtype=forward.dtype)
+
+
+def reverse_hacking(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Ground speed along the heading that opposes the forward command, in m/s.
+
+  A forward command returns the backward component. A reverse command
+  returns the forward component. Speed with the command, a command inside
+  the stand-still band, and a missing command return 0. The reward weight
+  supplies the sign.
+  """
+  command = env.command_manager.get_command(command_name)
+  if command is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  along = _reference_forward_speed(env, command_name, asset_cfg)
+  asked = command[:, 0]
+  opposing = torch.relu(-torch.sign(asked) * along)
+  commanded = asked.abs() > _STAND_COMMAND_EPS
+  return torch.where(commanded, opposing, torch.zeros_like(opposing))
 
 
 def stand_still(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
@@ -1506,7 +1529,7 @@ def _wave_columns(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 def _obstacle_columns(env: ManagerBasedRlEnv) -> torch.Tensor | None:
-  """True on a bump, inverse-stair, terrace, or cube column.
+  """True on a bump, barrier, inverse-stair, terrace, or cube column.
 
   Pyramid stairs are a descent and stay false. None when the grid is missing.
   """

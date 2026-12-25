@@ -40,7 +40,7 @@ Do not rename or remove an existing reward id. Presets and `overlay.json` use th
 In `src/walter_rl/panel/overlay.py`:
 
 - Import the new constant.
-- Add a row in `_reward_fields`. Positive terms use the group `Reward weights`. Penalties use `Penalty weights`. The default is the same constant the `RewardTermCfg` uses.
+- Add a row in `_reward_fields`. Put it in the matching subsection: `Tracking`, `Ride and contact`, `Climb and tumble`, `Pose`, `Effort and smoothness`, or `Idle and stuck`. Keep each subsection contiguous so the panel draws one header. The default is the same constant the `RewardTermCfg` uses.
 - A new float param (`std`, a threshold, a reference force) needs its own row and must be listed in the key tuple inside `_apply_rewards`. An unknown reward name still raises `OverlayError`.
 - The param name must be an argument of the reward function.
 

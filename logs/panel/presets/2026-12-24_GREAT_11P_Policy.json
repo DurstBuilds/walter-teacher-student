@@ -1,0 +1,438 @@
+{
+  "rewards": {
+    "track_linear_velocity": {
+      "weight": 3.0,
+      "std": 0.2
+    },
+    "track_angular_velocity": {
+      "weight": 0.5,
+      "std": 0.2
+    },
+    "combined_tracking": {
+      "weight": 5.0,
+      "lin_std": 0.2,
+      "ang_std": 0.3
+    },
+    "heading_error": {
+      "weight": -2.0
+    },
+    "nominal_ride_height": {
+      "weight": 0.5,
+      "std": 0.08,
+      "target_height": 0.29
+    },
+    "wheel_contact": {
+      "weight": 0.0
+    },
+    "torso_contact": {
+      "weight": -1.5,
+      "force_ref": 30.0
+    },
+    "wheel_wheel_collision": {
+      "weight": -50.0
+    },
+    "wheel_slip": {
+      "weight": 0.0
+    },
+    "climb_progress": {
+      "weight": 5.0,
+      "speed": 0.2,
+      "min_height": 0.1
+    },
+    "predictive_tumble": {
+      "weight": 4.0,
+      "action_cap": 1.0,
+      "step_radii": 0.7
+    },
+    "flat_tumble": {
+      "weight": -1.0,
+      "min_height": 0.1
+    },
+    "tumble_switch": {
+      "weight": -0.5
+    },
+    "tumble_wheel_speed": {
+      "weight": -1.0,
+      "std": 0.5
+    },
+    "tumble_action_rate_l2": {
+      "weight": -0.05
+    },
+    "upright": {
+      "weight": -5.0
+    },
+    "body_roll_l2": {
+      "weight": -8.0
+    },
+    "backward_pitch": {
+      "weight": -10.0,
+      "deadzone": 0.45
+    },
+    "body_ang_vel_xy_l2": {
+      "weight": -0.2
+    },
+    "hip_pose": {
+      "weight": -1.0
+    },
+    "hip_inward": {
+      "weight": -30.0
+    },
+    "shin_level": {
+      "weight": -2.0
+    },
+    "action_rate_l2": {
+      "weight": -0.5
+    },
+    "limb_torque_l2": {
+      "weight": -0.0001
+    },
+    "cost_of_transport": {
+      "weight": 0.0
+    },
+    "stand_still": {
+      "weight": -5.0
+    },
+    "stuck": {
+      "weight": -0.5
+    }
+  },
+  "curriculum": {
+    "ramps": [
+      {
+        "target": "hyperparams.entropy_coef",
+        "knots": [
+          [
+            2000,
+            0.005
+          ],
+          [
+            3000,
+            0.003
+          ]
+        ]
+      }
+    ],
+    "unlock_iteration": 0,
+    "speed_bump_unlock_iteration": 0,
+    "promote_distance_m": 3.5,
+    "demote_fraction": 0.25
+  },
+  "observations": {
+    "privileged_actor": "raw",
+    "terms": {
+      "command": {
+        "enabled": true
+      },
+      "heading_sincos": {
+        "enabled": true
+      },
+      "projected_gravity": {
+        "enabled": true
+      },
+      "base_ang_vel": {
+        "enabled": true,
+        "history_s": 0.4
+      },
+      "hip_pos": {
+        "enabled": false
+      },
+      "knee_sincos": {
+        "enabled": false
+      },
+      "joint_vel": {
+        "enabled": false,
+        "history_s": 0.4
+      },
+      "motor_torques": {
+        "enabled": true,
+        "history_s": 0.4
+      },
+      "actions": {
+        "enabled": true,
+        "history_s": 0.4
+      },
+      "joint_pos": {
+        "enabled": false,
+        "history_s": 0.4
+      },
+      "base_lin_vel": {
+        "enabled": true
+      },
+      "height_scan": {
+        "enabled": true
+      },
+      "wheel_contact_flags": {
+        "enabled": false
+      },
+      "wheel_contact_force": {
+        "enabled": false
+      },
+      "physics_parameters": {
+        "enabled": false
+      }
+    },
+    "scan_length": 2.0,
+    "scan_width": 0.8,
+    "scan_resolution": 0.2
+  },
+  "randomization": {
+    "enabled": false,
+    "friction": [
+      0.4,
+      1.2
+    ],
+    "mass_scale": [
+      0.8,
+      1.2
+    ],
+    "effort_scale": [
+      0.8,
+      1.2
+    ],
+    "com_x": [
+      -0.025,
+      0.025
+    ],
+    "com_y": [
+      -0.025,
+      0.025
+    ],
+    "com_z": [
+      -0.03,
+      0.03
+    ],
+    "delay_lags": [
+      0,
+      4
+    ],
+    "push_enabled": true,
+    "push_x": [
+      -0.5,
+      0.5
+    ],
+    "push_y": [
+      -0.5,
+      0.5
+    ],
+    "push_z": [
+      -0.4,
+      0.4
+    ],
+    "push_roll": [
+      -0.52,
+      0.52
+    ],
+    "push_pitch": [
+      -0.52,
+      0.52
+    ],
+    "push_yaw": [
+      -0.78,
+      0.78
+    ]
+  },
+  "terrain": {
+    "reward_scales": [
+      {
+        "reward": "hip_pose",
+        "scales": {
+          "random_rough": 1.0,
+          "pyramid_stairs_inv": 0.1,
+          "speed_bump_round": 1.0,
+          "speed_bump_square": 1.0,
+          "random_grid": 0.5,
+          "pyramid_stairs": 0.5,
+          "flat": 2.0,
+          "terrace_stairs": 0.5,
+          "wave": 0.25
+        }
+      },
+      {
+        "reward": "shin_level",
+        "scales": {
+          "random_rough": 1.0,
+          "pyramid_stairs_inv": 1.0,
+          "speed_bump_round": 0.5,
+          "speed_bump_square": 0.5,
+          "random_grid": 0.5,
+          "pyramid_stairs": 0.5,
+          "flat": 2.0,
+          "terrace_stairs": 1.0,
+          "wave": 0.25
+        }
+      },
+      {
+        "reward": "upright",
+        "scales": {
+          "random_rough": 1.0,
+          "pyramid_stairs_inv": 0.5,
+          "speed_bump_round": 1.0,
+          "speed_bump_square": 1.0,
+          "random_grid": 2.0,
+          "pyramid_stairs": 0.5,
+          "flat": 5.0,
+          "terrace_stairs": 0.5,
+          "wave": 5.0
+        }
+      },
+      {
+        "reward": "flat_tumble",
+        "scales": {
+          "random_rough": 1.0,
+          "pyramid_stairs_inv": 1.0,
+          "speed_bump_round": 1.0,
+          "speed_bump_square": 1.0,
+          "random_grid": 1.0,
+          "pyramid_stairs": 1.0,
+          "flat": 2.0,
+          "terrace_stairs": 1.0,
+          "wave": 2.0
+        }
+      },
+      {
+        "reward": "predictive_tumble",
+        "scales": {
+          "random_rough": 1.0,
+          "pyramid_stairs_inv": 1.0,
+          "speed_bump_round": 1.0,
+          "speed_bump_square": 1.0,
+          "random_grid": 0.2,
+          "pyramid_stairs": 0.0,
+          "flat": 0.0,
+          "terrace_stairs": 1.0,
+          "wave": 0.0
+        }
+      }
+    ],
+    "columns": {
+      "flat": true,
+      "wave": true,
+      "speed_bump_round": true,
+      "speed_bump_square": true,
+      "pyramid_stairs_inv": true,
+      "pyramid_stairs": true,
+      "terrace_stairs": true,
+      "random_rough": true,
+      "random_grid": true
+    },
+    "velocity_ceiling": {
+      "flat": 3.0,
+      "wave": 2.0,
+      "speed_bump_round": 2.0,
+      "speed_bump_square": 2.0,
+      "pyramid_stairs_inv": 0.6,
+      "pyramid_stairs": 2.0,
+      "terrace_stairs": 1.0,
+      "random_rough": 3.0,
+      "random_grid": 1.0
+    },
+    "angular_velocity_ceiling": {
+      "flat": 2.0,
+      "wave": 2.0,
+      "speed_bump_round": 0.5,
+      "speed_bump_square": 0.5,
+      "pyramid_stairs_inv": 0.1,
+      "pyramid_stairs": 0.25,
+      "terrace_stairs": 0.0,
+      "random_rough": 1.0,
+      "random_grid": 0.5
+    },
+    "bump_radii": [
+      0.8,
+      1.0,
+      1.25,
+      1.5,
+      1.75,
+      2.0,
+      2.25,
+      2.5,
+      2.75,
+      2.8
+    ],
+    "wave_amplitude": [
+      0.15,
+      0.25
+    ],
+    "wave_scale": 3.0,
+    "stair_height": [
+      0.1,
+      0.22
+    ],
+    "terrace_steps": 4,
+    "terrace_landing_m": 2.0,
+    "terrace_step_width": 0.3,
+    "cube_height_scale": 0.6,
+    "cube_width": 1.0,
+    "num_rows": 10,
+    "tile_x": 10.0,
+    "tile_y": 10.0
+  },
+  "simulation": {
+    "action_space": "sin_tumble_plus",
+    "control_hz": 50,
+    "episode_length_s": 20.0,
+    "hip_stiffness": 800.0,
+    "hip_damping": 100.0,
+    "knee_position_gain": 200.0,
+    "knee_velocity_gain": 100.0,
+    "waist_stiffness": 800.0,
+    "waist_damping": 0.0,
+    "hip_action_scale": 1.2217304763960306,
+    "knee_action_scale": 8.0,
+    "knee_tumble_threshold": 0.5,
+    "wheel_action_scale": 30.0,
+    "lin_vel_x": [
+      -0.5,
+      3.0
+    ],
+    "command_interval": [
+      10,
+      15
+    ],
+    "ang_vel_z": [
+      -2.0,
+      2.0
+    ],
+    "standing_fraction": 0.2,
+    "standing_yaw_fraction": 0.5,
+    "heading_fraction": 0.0,
+    "forward_fraction": 0.7
+  },
+  "hyperparams": {
+    "learning_rate": 0.001,
+    "entropy_coef": 0.005,
+    "clip_param": 0.2,
+    "gamma": 0.99,
+    "lam": 0.95,
+    "epochs": 5,
+    "minibatches": 4,
+    "desired_kl": 0.01,
+    "steps_per_env": 50,
+    "save_interval": 100,
+    "init_std_hip": 0.3,
+    "std_floor_hip": 0.05,
+    "init_std_knee": 0.3,
+    "std_floor_knee": 0.05,
+    "init_std_tumble": 0.75,
+    "std_floor_tumble": 0.3,
+    "init_std_waist": 0.3,
+    "std_floor_waist": 0.1,
+    "init_std_wheel": 0.3,
+    "std_floor_wheel": 0.01,
+    "latent_dim": 32,
+    "actor_hidden": [
+      512,
+      256,
+      128
+    ],
+    "critic_hidden": [
+      512,
+      256,
+      128
+    ],
+    "encoder_hidden": [
+      256,
+      128
+    ]
+  }
+}

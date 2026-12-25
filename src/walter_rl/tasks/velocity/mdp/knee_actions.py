@@ -1,21 +1,25 @@
 """Knee sin-pose and a shared tumble speed.
 
-Each knee command is clamped to ``[0, 1]`` and treated as the sine of the
-absolute shin angle. That angle is the hip joint plus the knee joint. Both
-hinges rotate about torso +Y, so the angles add. The front-left and
-back-right knee axes point along -Y, so a positive joint angle is the
-opposite rotation on those two. Sine 0 leaves the wheel-pair axis
-horizontal. Sine 1 lifts the forward wheel of every shin.
+Each knee command is clamped to ``[0, 1]`` and lifts whichever wheel is
+currently forward on that shin. The world shin angle is the hip joint plus
+the signed knee joint. Both hinges rotate about torso +Y, so the angles
+add. The front-left and back-right knee axes point along -Y, so a positive
+joint angle is the opposite rotation on those two. Command 0 leaves the
+wheel-pair axis horizontal. Command 1 lifts the forward wheel of every
+shin. Wheel 1 starts at +X, so that lift is world angle ``-asin`` while
+``cos`` of the shin is non-negative. After a half-turn tumble wheel 2 is
+forward, and the same lift is ``π - asin``.
 
 ``knee_tumble`` is one extra action. Above its threshold every knee gets the
 same joint speed, ``(raw - threshold) * scale`` rad/s, and the sin pose is
 not applied. When the action falls back through the threshold, each knee
 keeps turning forward at ``KNEE_TUMBLE_COAST_SPEED`` while its shin is still
 short of the commanded angle by more than ``KNEE_TUMBLE_SETTLE_TOL``. The
-commanded angle is ``-asin`` of that knee's sin pose, in the same world
-sense on every shin. Reaching that window, passing the command, or already
-sitting within the tolerance of the command plus 180° ends the coast and
-the sin pose locks. A late sample past the command does not take another turn.
+commanded angle is the same forward-wheel lift as the sin pose, in the
+same world sense on every shin. Reaching that window, passing the command,
+or already sitting within the tolerance of the other half-turn horizontal
+ends the coast and the sin pose locks. A late sample past the command does
+not take another turn.
 """
 
 from __future__ import annotations
@@ -49,8 +53,8 @@ def _approaching_command(shifted: torch.Tensor, tolerance: float) -> torch.Tenso
   forward. The acceptance window is ``tolerance`` wide on the near side of
   the command. Anywhere past the command is already an overshoot, so the
   coast ends and the sin pose locks instead of winding on. The same
-  tolerance around the command plus 180° also ends the coast: that release
-  is already on the other stop, and another turn is not required.
+  tolerance around the opposite half-turn pose also ends the coast: that
+  release is already on the other stop, and another turn is not required.
   """
   distance = shifted.abs()
   near_half_turn = (math.pi - distance) <= tolerance
@@ -84,37 +88,46 @@ def nearest_knee_target(
   current: torch.Tensor,
   axis_sign: torch.Tensor | float = 1.0,
 ) -> torch.Tensor:
-  """Knee position nearest ``current`` whose world shin angle matches the command.
+  """Knee position nearest ``current`` that lifts the current forward wheel.
 
   World shin angle is ``hip + axis_sign * knee``. ``axis_sign`` is the joint
-  axis Y component, ``-1`` where the axis is -Y. Positive rotation about +Y
-  drops the forward wheel, so every command uses ``-asin`` and lies in
-  ``[-π/2, 0]``. The pose half a turn away has the same sine. The nearer of
-  the two is used, plus whole turns, so a tumble is not unwound.
+  axis Y component, ``-1`` where the axis is -Y. The target stays in the
+  current half turn, plus whole turns, so a tumble is not unwound.
   """
-  asin = torch.asin(sin_cmd)
-  return _knee_target_from_asin(-asin, math.pi + asin, hip, current, axis_sign)
+  return _knee_target_from_asin(torch.asin(sin_cmd), hip, current, axis_sign)
+
+
+def commanded_world_shin(
+  asin: torch.Tensor,
+  hip: torch.Tensor,
+  knee: torch.Tensor,
+  axis_sign: torch.Tensor | float,
+) -> torch.Tensor:
+  """World shin angle that lifts the current forward wheel by ``asin``.
+
+  Wheel 1 sits at +X, so it is forward while ``cos`` of the world shin is
+  non-negative. The lift is then ``-asin``. After a half turn wheel 2 is
+  forward, wheel-2 height follows ``sin``, and the same lift is ``π - asin``.
+  """
+  world = hip + axis_sign * knee
+  return torch.where(torch.cos(world) >= 0.0, -asin, math.pi - asin)
 
 
 def _knee_target_from_asin(
-  neg_asin: torch.Tensor,
-  pi_plus_asin: torch.Tensor,
+  asin: torch.Tensor,
   hip: torch.Tensor,
   current: torch.Tensor,
   axis_sign: torch.Tensor | float,
 ) -> torch.Tensor:
-  """Nearest knee angle. The two sine mates are ``-asin`` and ``π + asin``."""
-  primary = axis_sign * (neg_asin - hip)
-  flipped = axis_sign * (pi_plus_asin - hip)
-  to_primary = _wrap_to_pi(primary - current)
-  to_flipped = _wrap_to_pi(flipped - current)
-  use_flipped = to_flipped.abs() < to_primary.abs()
-  return current + torch.where(use_flipped, to_flipped, to_primary)
+  """Nearest knee angle for the forward-wheel lift in the current half turn."""
+  world = commanded_world_shin(asin, hip, current, axis_sign)
+  target = axis_sign * (world - hip)
+  return current + _wrap_to_pi(target - current)
 
 
 @dataclass(kw_only=True)
 class AbsoluteKneeSinActionCfg(BaseActionCfg):
-  """Four knee commands. Each raw value is clipped to ``[0, 1]`` and used as sine."""
+  """Four knee commands. Each raw value is clipped to ``[0, 1]`` and lifts the forward wheel."""
 
   hip_actuator_names: tuple[str, ...] = (r".*_hip",)
 
@@ -126,7 +139,7 @@ class AbsoluteKneeSinActionCfg(BaseActionCfg):
 
 
 class AbsoluteKneeSinAction(BaseAction):
-  """Map each knee command onto the nearest hip-relative shin pose."""
+  """Map each knee command onto the forward-wheel lift in the current half turn."""
 
   cfg: AbsoluteKneeSinActionCfg
 
@@ -137,7 +150,7 @@ class AbsoluteKneeSinAction(BaseAction):
     self._store_asin()
 
   def process_actions(self, actions: torch.Tensor) -> None:
-    """Scale, clamp to ``[0, 1]``, and store both shin angles that share that sine."""
+    """Scale, clamp to ``[0, 1]``, and store ``asin`` of that lift command."""
     super().process_actions(actions)
     self._processed_actions = self._processed_actions.clamp(0.0, 1.0)
     self._store_asin()
@@ -147,9 +160,7 @@ class AbsoluteKneeSinAction(BaseAction):
     joints = self._entity.data.joint_pos
     hip = joints[:, self._hip_ids]
     current = joints[:, self._target_ids]
-    target = _knee_target_from_asin(
-      self._neg_asin, self._pi_plus_asin, hip, current, self._axis_signs
-    )
+    target = _knee_target_from_asin(self._asin, hip, current, self._axis_signs)
     self._entity.set_joint_position_target(target, joint_ids=self._target_ids)
     # World shin angle is hip + axis_sign * knee, so the knee rate that holds
     # it is -axis_sign * hip_vel. A zero speed target makes damping fight that.
@@ -159,10 +170,8 @@ class AbsoluteKneeSinAction(BaseAction):
     )
 
   def _store_asin(self) -> None:
-    """Keep ``-asin`` and ``π + asin`` of the clamped command for this policy step."""
-    asin = torch.asin(self._processed_actions)
-    self._neg_asin = -asin
-    self._pi_plus_asin = math.pi + asin
+    """Keep ``asin`` of the clamped command for this policy step."""
+    self._asin = torch.asin(self._processed_actions)
 
 
 def _paired_hip_ids(action: BaseAction, patterns: tuple[str, ...]) -> torch.Tensor:
@@ -245,9 +254,6 @@ class KneeTumbleAction(BaseAction):
     self._latched_spin = torch.zeros(
       self.num_envs, _KNEE_COUNT, device=self.device
     )
-    self._latched_target = torch.zeros(
-      self.num_envs, _KNEE_COUNT, device=self.device
-    )
     self._pose: AbsoluteKneeSinAction | None = None
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
@@ -270,8 +276,8 @@ class KneeTumbleAction(BaseAction):
     target is the sin pose again and the tumble speed is cleared.
 
     The masks cover every environment. Writing them all avoids a host sync
-    on ``any()`` inside the physics substep. Fast, spin, and the command
-    angle are latched on the first substep of the policy step.
+    on ``any()`` inside the physics substep. Fast and spin are latched on
+    the first substep of the policy step.
     """
     joints = self._entity.data.joint_pos
     fast = self._latched_step()
@@ -299,13 +305,12 @@ class KneeTumbleAction(BaseAction):
     return self._shared_speed(self._fast)
 
   def _latched_step(self) -> torch.Tensor:
-    """Fast, spin, and command angle for this policy step, computed once."""
+    """Fast and spin for this policy step, computed once."""
     if not self._latch_open:
       return self._latched_fast
     fast = self._raw_actions[:, 0] > self.cfg.threshold
     self._latched_fast = fast
     self._latched_spin = self._spin_speed(fast)
-    self._latched_target = self._pose_term()._neg_asin
     return fast
 
   def _update_coast(self, fast: torch.Tensor, joints: torch.Tensor) -> None:
@@ -314,11 +319,16 @@ class KneeTumbleAction(BaseAction):
     Entry is only possible on the first substep: later substeps already
     stored this step's fast bit, so the falling edge is gone. Each substep
     drops any knee that has reached the settle window or passed the command.
+    The command is the forward-wheel lift for the shin half turn the knee
+    is in now, so a stop after 180° still settles on a lifted front wheel.
     """
-    shin = _wrap_to_pi(
-      joints[:, self._hip_ids] + self._axis_signs * joints[:, self._knee_ids]
+    hip = joints[:, self._hip_ids]
+    knee = joints[:, self._knee_ids]
+    shin = _wrap_to_pi(hip + self._axis_signs * knee)
+    target = commanded_world_shin(
+      self._pose_term()._asin, hip, knee, self._axis_signs
     )
-    shifted = _wrap_to_pi(shin - self._latched_target)
+    shifted = _wrap_to_pi(shin - target)
     enter = self._fast & ~fast
     self._coasting = self._coasting | enter.unsqueeze(-1)
     self._coasting = self._coasting & _approaching_command(shifted, self._settle_tol)

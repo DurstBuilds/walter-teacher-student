@@ -233,7 +233,7 @@ def _trim_gpu_cache(device: str) -> None:
   """Return unused GPU pools to the driver before the clip allocates.
 
   Warp keeps a memory pool above the live training batch. Releasing that
-  reserve for one synchronize gives the one-env clip room, then the previous
+  reserve for one synchronize gives the five-robot clip room, then the previous
   threshold is restored so later updates keep the pool.
   """
   if not _uses_cuda(device):

@@ -204,9 +204,9 @@ def _knee_channel(_term, label: str, group: str) -> ActionChannel:
     label=label,
     group=group,
     hint=(
-      "Clipped to 0–1 and read as -sin of the world shin angle. "
-      "0 holds the wheels level and 1 lifts the forward wheel. "
-      "Front-left and back-right joint axes are reversed, so that lift is a positive joint angle."
+      "Clipped to 0–1. 0 holds the wheels level and 1 lifts whichever wheel is currently forward. "
+      "After a half-turn tumble the shin turns the other way so that same command still lifts the front wheel. "
+      "Front-left and back-right joint axes are reversed, so the first-half lift is a positive joint angle."
     ),
     minimum=0.0,
     maximum=1.0,

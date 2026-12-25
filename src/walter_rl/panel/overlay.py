@@ -75,6 +75,7 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   _TEACHER_ROWS,
   _TEACHER_SCAN_LENGTH,
   _TEACHER_SCAN_OFFSET,
+  _TEACHER_SCAN_ORIGIN_Z,
   _TEACHER_SCAN_RESOLUTION,
   _TEACHER_SCAN_WIDTH,
   _TEACHER_TILE_SIZE,
@@ -88,6 +89,7 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   TEACHER_ACTION_RATE_WEIGHT,
   TEACHER_BACKWARD_PITCH_WEIGHT,
   TEACHER_BODY_ROLL_WEIGHT,
+  TEACHER_BARRIER_HEIGHT_M,
   TEACHER_BUMP_HEIGHT_R,
   TEACHER_CLIMB_PROGRESS_WEIGHT,
   TEACHER_COMBINED_TRACK_WEIGHT,
@@ -99,6 +101,7 @@ from walter_rl.tasks.velocity.config.walter_fs.env_cfgs import (
   TEACHER_HIP_POSE_WEIGHT,
   TEACHER_LIMB_TORQUE_WEIGHT,
   TEACHER_PREDICTIVE_TUMBLE_WEIGHT,
+  TEACHER_REVERSE_HACKING_WEIGHT,
   TEACHER_RIDE_HEIGHT_WEIGHT,
   TEACHER_ROLL_PITCH_WEIGHT,
   TEACHER_SHIN_LEVEL_WEIGHT,
@@ -186,6 +189,10 @@ _LAUNCH_NAME = "launch.json"
 _APPEARANCE_NAME = "appearance.json"
 _APPEARANCE_THEMES = ("green", "light", "dark")
 _APPEARANCE_BRIGHTNESS = 100.0
+_APPEARANCE_FONT_SCALE = 100.0
+_APPEARANCE_FONT_SCALE_MIN = 80.0
+_APPEARANCE_FONT_SCALE_MAX = 140.0
+_APPEARANCE_FONT_WEIGHTS = ("regular", "medium", "bold")
 _LAUNCH_DEVICES = ("auto", "cuda:0", "cpu")
 _LAUNCH_ENVS = 1024
 _LAUNCH_UPDATES = 1000
@@ -240,6 +247,7 @@ _COLUMNS = (
   ("terrace_stairs", "Terraces"),
   ("random_rough", "Rough"),
   ("random_grid", "Cubes"),
+  ("barriers", "Barriers"),
 )
 _TABS = (
   ("rewards", "REWARDS"),
@@ -840,7 +848,7 @@ def read_appearance(root: Path) -> tuple[dict, bool]:
 
 
 def write_appearance(root: Path, body: dict) -> dict:
-  """Remember the theme, brightness, and training-params fold."""
+  """Remember the theme, brightness, font size, font weight, hints, and fold states."""
   appearance = _coerce_appearance(body)
   path = root / _PANEL_DIR / _APPEARANCE_NAME
   path.parent.mkdir(parents=True, exist_ok=True)
@@ -856,46 +864,47 @@ def ensure_active(root: Path) -> Path:
   return path
 
 
-def list_presets(root: Path) -> dict[str, list[str]]:
-  """Preset names saved for each tab, in alphabetical order."""
-  found = {}
-  for tab in _TAB_IDS:
-    folder = root / _PANEL_DIR / _PRESET_DIR / tab
-    if not folder.is_dir():
-      found[tab] = []
-      continue
-    found[tab] = sorted(path.stem for path in folder.glob("*.json") if path.is_file())
-  return found
+def list_presets(root: Path) -> list[str]:
+  """Whole-panel preset names, in alphabetical order."""
+  _migrate_tab_presets(root)
+  folder = _preset_root(root)
+  if not folder.is_dir():
+    return []
+  return sorted(path.stem for path in folder.glob("*.json") if path.is_file())
 
 
 def save_preset(
   root: Path,
-  tab: str,
   name: object,
   overlay: dict,
   run_name: object = "",
   *,
   moment: datetime | None = None,
 ) -> str:
-  """Store one tab of ``overlay`` and return the filename that was used."""
+  """Store the full overlay and return the filename that was used."""
   saved = preset_save_name(name, run_name, moment=moment)
-  path = _preset_file(root, tab, saved)
+  parsed = parse_overlay(overlay)
+  path = _preset_file(root, saved)
   path.parent.mkdir(parents=True, exist_ok=True)
-  path.write_text(json.dumps(overlay[tab], indent=2) + "\n")
+  path.write_text(json.dumps(parsed, indent=2) + "\n")
   return saved
 
 
-def load_preset(root: Path, tab: str, name: object) -> dict:
-  """Replace one tab in the armed overlay and return the merged result."""
-  path = _preset_file(root, tab, name)
+def read_preset(root: Path, name: object) -> dict:
+  """Return one saved overlay without writing the armed file."""
+  _migrate_tab_presets(root)
+  path = _preset_file(root, name)
   if not path.is_file():
     raise OverlayError("Preset not found.")
   payload = _read_json(path, "Preset is not valid JSON.")
   if not isinstance(payload, dict):
     raise OverlayError("Preset is not valid JSON.")
-  current, _warning = read_active(root)
-  current[tab] = payload
-  parsed = parse_overlay(current)
+  return parse_overlay(payload)
+
+
+def load_preset(root: Path, name: object) -> dict:
+  """Replace the armed overlay with one saved preset."""
+  parsed = read_preset(root, name)
   write_active(root, parsed)
   return parsed
 
@@ -1190,11 +1199,14 @@ def _apply_velocity_ceilings(cfg, terrain: dict, kept: dict) -> None:
 
 
 def _retune_columns(subs: dict, terrain: dict) -> None:
-  """Write bump, wave, stair, terrace, and cube numbers onto columns that remain."""
+  """Write bump, barrier, wave, stair, terrace, and cube numbers onto remaining columns."""
   radii = tuple(float(value) for value in terrain["bump_radii"])
   for name in ("speed_bump_round", "speed_bump_square"):
     if name in subs:
       subs[name] = replace(subs[name], height_radii=radii)
+  if "barriers" in subs:
+    heights = tuple(float(value) for value in terrain["barrier_heights"])
+    subs["barriers"] = replace(subs["barriers"], height_m=heights)
   if "wave" in subs:
     subs["wave"] = replace(
       subs["wave"],
@@ -1379,6 +1391,7 @@ def apply_privileged_scan(cfg, overlay: dict) -> None:
     size=(length, float(obs["scan_width"])),
     resolution=float(obs["scan_resolution"]),
     offset=_TEACHER_SCAN_OFFSET,
+    offset_z=_TEACHER_SCAN_ORIGIN_Z,
   )
   drawn = bool(obs["terms"]["height_scan"]["enabled"])
   sensor.debug_vis = drawn
@@ -1453,12 +1466,79 @@ def _check_relationships(values: dict) -> None:
       raise OverlayError(f"{label} needs at least one observation.")
 
 
-def _preset_file(root: Path, tab: str, name: object) -> Path:
+def _preset_root(root: Path) -> Path:
+  """Folder that holds whole-panel preset files."""
+  return root / _PANEL_DIR / _PRESET_DIR
+
+
+def _preset_file(root: Path, name: object) -> Path:
   """Path for one named preset. The name is a single safe filename."""
-  if tab not in _TAB_IDS:
-    raise OverlayError("Unknown tab.")
   cleaned = clean_preset_name(name)
-  return root / _PANEL_DIR / _PRESET_DIR / tab / f"{cleaned}.json"
+  return _preset_root(root) / f"{cleaned}.json"
+
+
+def _migrate_tab_presets(root: Path) -> None:
+  """Merge leftover per-tab files into whole-panel presets.
+
+  Missing tabs come from the armed overlay. Existing whole-panel files
+  are left alone, and the old tab folders stay on disk unused.
+  """
+  folder = _preset_root(root)
+  if not folder.is_dir():
+    return
+  names = _legacy_preset_names(folder)
+  if not names:
+    return
+  armed, _warning = read_active(root)
+  for name in names:
+    dest = folder / f"{name}.json"
+    if dest.is_file():
+      continue
+    merged = _merge_legacy_preset(folder, name, armed)
+    if merged is None:
+      continue
+    dest.write_text(json.dumps(merged, indent=2) + "\n")
+
+
+def _legacy_preset_names(folder: Path) -> list[str]:
+  """Names that still have at least one per-tab preset file."""
+  found: set[str] = set()
+  for tab in _TAB_IDS:
+    tab_dir = folder / tab
+    if not tab_dir.is_dir():
+      continue
+    for path in tab_dir.glob("*.json"):
+      if not path.is_file():
+        continue
+      try:
+        found.add(clean_preset_name(path.stem))
+      except OverlayError:
+        continue
+  return sorted(found)
+
+
+def _merge_legacy_preset(folder: Path, name: str, armed: dict) -> dict | None:
+  """Copy saved tabs onto ``armed``. Return None when nothing usable remains."""
+  merged = _copy(armed)
+  found = False
+  for tab in _TAB_IDS:
+    path = folder / tab / f"{name}.json"
+    if not path.is_file():
+      continue
+    try:
+      payload = _read_json(path, "Preset is not valid JSON.")
+    except OverlayError:
+      continue
+    if not isinstance(payload, dict):
+      continue
+    merged[tab] = payload
+    found = True
+  if not found:
+    return None
+  try:
+    return parse_overlay(merged)
+  except OverlayError:
+    return None
 
 
 def _read_json(path: Path, message: str):
@@ -1608,8 +1688,9 @@ def _as_reward_scales(value: object, field: Field) -> list[dict]:
     if not isinstance(raw, dict):
       raise OverlayError(f"{reward} needs a scale on each terrain column.")
     written = {}
+    fill = 0.0 if reward in ("hip_pose", "shin_level") else 1.0
     for column in columns:
-      number = _finite(raw.get(column, 0.0), field.label)
+      number = _finite(raw.get(column, fill), field.label)
       _bounds(number, field.label, field.low, field.high)
       written[column] = number
     scales.append({"reward": reward, "scales": written})
@@ -1766,28 +1847,52 @@ def _apply_privileged_actor(agent_cfg: dict, mode: str) -> None:
 
 
 def _default_appearance() -> dict:
-  """Phosphor theme, full brightness, and the training params left open."""
+  """Phosphor theme, full brightness, default type, hints on, and both folds left open."""
   return {
     "theme": "green",
     "brightness": _APPEARANCE_BRIGHTNESS,
+    "font_scale": _APPEARANCE_FONT_SCALE,
+    "font_weight": "regular",
+    "hints": True,
     "train_open": True,
+    "settings_open": True,
   }
 
 
 def _coerce_appearance(payload: dict) -> dict:
-  """Keep a known theme, a brightness from 0 to 100, and the fold state."""
+  """Keep a known theme, brightness, font, hints, and the fold states."""
   appearance = _default_appearance()
   theme = payload.get("theme")
   brightness = payload.get("brightness")
+  font_scale = payload.get("font_scale")
+  font_weight = payload.get("font_weight")
+  font_bold = payload.get("font_bold")
+  hints = payload.get("hints")
   train_open = payload.get("train_open")
+  settings_open = payload.get("settings_open")
   if theme in _APPEARANCE_THEMES:
     appearance["theme"] = theme
   if isinstance(brightness, (int, float)) and not isinstance(brightness, bool):
     appearance["brightness"] = round(min(100.0, max(0.0, float(brightness))), 1)
+  if isinstance(font_scale, (int, float)) and not isinstance(font_scale, bool):
+    appearance["font_scale"] = round(
+      min(_APPEARANCE_FONT_SCALE_MAX, max(_APPEARANCE_FONT_SCALE_MIN, float(font_scale))),
+      1,
+    )
+  if font_weight in _APPEARANCE_FONT_WEIGHTS:
+    appearance["font_weight"] = font_weight
+  elif font_bold is True:
+    appearance["font_weight"] = "bold"
+  if isinstance(hints, bool):
+    appearance["hints"] = hints
   if isinstance(train_open, bool):
     appearance["train_open"] = train_open
   elif "train_open" not in payload:
     appearance.pop("train_open")
+  if isinstance(settings_open, bool):
+    appearance["settings_open"] = settings_open
+  elif "settings_open" not in payload:
+    appearance.pop("settings_open")
   return appearance
 
 
@@ -1876,52 +1981,53 @@ def _choice(path, tab, group, label, default, options, hint=""):
 def _reward_fields() -> list[Field]:
   """Weights and the kernels already attached to those reward terms."""
   rows = (
-    ("track_linear_velocity", "weight", "Reward weights", "Forward tracking", TEACHER_FORWARD_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("track_linear_velocity", "std", "Reward weights", "Forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
-    ("track_angular_velocity", "weight", "Reward weights", "Yaw tracking", TEACHER_YAW_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("track_angular_velocity", "std", "Reward weights", "Yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
-    ("combined_tracking", "weight", "Reward weights", "Combined tracking", TEACHER_COMBINED_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("combined_tracking", "lin_std", "Reward weights", "Combined forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
-    ("combined_tracking", "ang_std", "Reward weights", "Combined yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
-    ("nominal_ride_height", "weight", "Reward weights", "Ride height", TEACHER_RIDE_HEIGHT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("nominal_ride_height", "std", "Reward weights", "Height width", _RIDE_STD, 0.01, 0.01, 5),
-    ("nominal_ride_height", "target_height", "Reward weights", "Target height", RIDE_HEIGHT_MAX, 0.01, 0.05, 1.5),
-    ("wheel_contact", "weight", "Reward weights", "Wheel contact", TEACHER_WHEEL_CONTACT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("climb_progress", "weight", "Reward weights", "Climb progress", TEACHER_CLIMB_PROGRESS_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("climb_progress", "speed", "Reward weights", "Climb progress speed", CLIMB_PROGRESS_SPEED, 0.05, 0.05, 3),
-    ("climb_progress", "min_height", "Reward weights", "Climb progress height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
-    ("predictive_tumble", "weight", "Reward weights", "Predictive tumble", TEACHER_PREDICTIVE_TUMBLE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("predictive_tumble", "action_cap", "Reward weights", "Tumble action cap", PREDICTIVE_TUMBLE_ACTION_CAP, 0.1, 0, 6),
-    ("predictive_tumble", "step_radii", "Reward weights", "Up-step height", PREDICTIVE_TUMBLE_STEP_RADII, 0.01, 0, 4),
-    ("cost_of_transport", "weight", "Penalty weights", "Cost of transport", TEACHER_COT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("heading_error", "weight", "Penalty weights", "Heading error", TEACHER_HEADING_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("upright", "weight", "Penalty weights", "Upright", TEACHER_UPRIGHT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("backward_pitch", "weight", "Penalty weights", "Backward pitch", TEACHER_BACKWARD_PITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("backward_pitch", "deadzone", "Penalty weights", "Backward pitch deadzone", BACKWARD_PITCH_DEADZONE, 0.01, 0, 1.57),
-    ("wheel_wheel_collision", "weight", "Penalty weights", "Wheel collision", TEACHER_WHEEL_COLLISION_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("action_rate_l2", "weight", "Penalty weights", "Action rate", TEACHER_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("tumble_action_rate_l2", "weight", "Penalty weights", "Tumble action rate", TEACHER_TUMBLE_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("limb_torque_l2", "weight", "Penalty weights", "Motor torque", TEACHER_LIMB_TORQUE_WEIGHT, 0.00001, -0.01, 0.01),
-    ("body_ang_vel_xy_l2", "weight", "Penalty weights", "Roll and pitch rate", TEACHER_ROLL_PITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("torso_contact", "weight", "Penalty weights", "Torso contact", TEACHER_TORSO_CONTACT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("torso_contact", "force_ref", "Penalty weights", "Torso force reference", TEACHER_TORSO_CONTACT_FORCE_REF_N, 1, 1, 200),
-    ("wheel_slip", "weight", "Penalty weights", "Wheel slip", TEACHER_SLIP_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("body_roll_l2", "weight", "Penalty weights", "Body roll", TEACHER_BODY_ROLL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("hip_pose", "weight", "Penalty weights", "Hip pose", TEACHER_HIP_POSE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("hip_inward", "weight", "Penalty weights", "Hip inward", TEACHER_HIP_INWARD_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("shin_level", "weight", "Penalty weights", "Shin level", TEACHER_SHIN_LEVEL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("flat_tumble", "weight", "Penalty weights", "Flat tumble", TEACHER_FLAT_TUMBLE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("flat_tumble", "min_height", "Penalty weights", "Flat tumble height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
-    ("tumble_switch", "weight", "Penalty weights", "Tumble switch", TEACHER_TUMBLE_SWITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("tumble_wheel_speed", "weight", "Penalty weights", "Tumble wheel speed", TEACHER_TUMBLE_WHEEL_SPEED_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("tumble_wheel_speed", "std", "Penalty weights", "Tumble wheel width", TUMBLE_WHEEL_SPEED_STD, 0.5, 0.5, 60),
-    ("stand_still", "weight", "Penalty weights", "Stand still", TEACHER_STAND_STILL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
-    ("stuck", "weight", "Penalty weights", "Stuck", TEACHER_STUCK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("track_linear_velocity", "weight", "Tracking", "Forward tracking", TEACHER_FORWARD_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("track_linear_velocity", "std", "Tracking", "Forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
+    ("track_angular_velocity", "weight", "Tracking", "Yaw tracking", TEACHER_YAW_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("track_angular_velocity", "std", "Tracking", "Yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
+    ("combined_tracking", "weight", "Tracking", "Combined tracking", TEACHER_COMBINED_TRACK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("combined_tracking", "lin_std", "Tracking", "Combined forward width", _LIN_VEL_STD, 0.01, 0.01, 5),
+    ("combined_tracking", "ang_std", "Tracking", "Combined yaw width", _ANG_VEL_STD, 0.01, 0.01, 5),
+    ("heading_error", "weight", "Tracking", "Heading error", TEACHER_HEADING_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("nominal_ride_height", "weight", "Ride and contact", "Ride height", TEACHER_RIDE_HEIGHT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("nominal_ride_height", "std", "Ride and contact", "Height width", _RIDE_STD, 0.01, 0.01, 5),
+    ("nominal_ride_height", "target_height", "Ride and contact", "Target height", RIDE_HEIGHT_MAX, 0.01, 0.05, 1.5),
+    ("wheel_contact", "weight", "Ride and contact", "Wheel contact", TEACHER_WHEEL_CONTACT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("torso_contact", "weight", "Ride and contact", "Torso contact", TEACHER_TORSO_CONTACT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("torso_contact", "force_ref", "Ride and contact", "Torso force reference", TEACHER_TORSO_CONTACT_FORCE_REF_N, 1, 1, 200),
+    ("wheel_wheel_collision", "weight", "Ride and contact", "Wheel collision", TEACHER_WHEEL_COLLISION_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("wheel_slip", "weight", "Ride and contact", "Wheel slip", TEACHER_SLIP_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("climb_progress", "weight", "Climb and tumble", "Climb progress", TEACHER_CLIMB_PROGRESS_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("climb_progress", "speed", "Climb and tumble", "Climb progress speed", CLIMB_PROGRESS_SPEED, 0.05, 0.05, 3),
+    ("climb_progress", "min_height", "Climb and tumble", "Climb progress height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
+    ("predictive_tumble", "weight", "Climb and tumble", "Predictive tumble", TEACHER_PREDICTIVE_TUMBLE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("predictive_tumble", "action_cap", "Climb and tumble", "Tumble action cap", PREDICTIVE_TUMBLE_ACTION_CAP, 0.1, 0, 6),
+    ("predictive_tumble", "step_radii", "Climb and tumble", "Up-step height", PREDICTIVE_TUMBLE_STEP_RADII, 0.01, 0, 4),
+    ("flat_tumble", "weight", "Climb and tumble", "Flat tumble", TEACHER_FLAT_TUMBLE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("flat_tumble", "min_height", "Climb and tumble", "Flat tumble height", CLIMB_PROGRESS_MIN_HEIGHT, 0.01, 0, 0.5),
+    ("tumble_switch", "weight", "Climb and tumble", "Tumble switch", TEACHER_TUMBLE_SWITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("tumble_wheel_speed", "weight", "Climb and tumble", "Tumble wheel speed", TEACHER_TUMBLE_WHEEL_SPEED_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("tumble_wheel_speed", "std", "Climb and tumble", "Tumble wheel width", TUMBLE_WHEEL_SPEED_STD, 0.5, 0.5, 60),
+    ("tumble_action_rate_l2", "weight", "Climb and tumble", "Tumble action rate", TEACHER_TUMBLE_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("upright", "weight", "Pose", "Upright", TEACHER_UPRIGHT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("body_roll_l2", "weight", "Pose", "Body roll", TEACHER_BODY_ROLL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("backward_pitch", "weight", "Pose", "Backward pitch", TEACHER_BACKWARD_PITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("backward_pitch", "deadzone", "Pose", "Backward pitch deadzone", BACKWARD_PITCH_DEADZONE, 0.01, 0, 1.57),
+    ("body_ang_vel_xy_l2", "weight", "Pose", "Roll and pitch rate", TEACHER_ROLL_PITCH_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("hip_pose", "weight", "Pose", "Hip pose", TEACHER_HIP_POSE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("hip_inward", "weight", "Pose", "Hip inward", TEACHER_HIP_INWARD_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("shin_level", "weight", "Pose", "Shin level", TEACHER_SHIN_LEVEL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("action_rate_l2", "weight", "Effort and smoothness", "Action rate", TEACHER_ACTION_RATE_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("limb_torque_l2", "weight", "Effort and smoothness", "Motor torque", TEACHER_LIMB_TORQUE_WEIGHT, 0.00001, -0.01, 0.01),
+    ("cost_of_transport", "weight", "Effort and smoothness", "Cost of transport", TEACHER_COT_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("stand_still", "weight", "Idle and stuck", "Stand still", TEACHER_STAND_STILL_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("stuck", "weight", "Idle and stuck", "Stuck", TEACHER_STUCK_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
+    ("reverse_hacking", "weight", "Idle and stuck", "Reverse hacking", TEACHER_REVERSE_HACKING_WEIGHT, _WEIGHT_STEP, -_REWARD_WEIGHT_LIMIT, _REWARD_WEIGHT_LIMIT),
   )
   fields = [
     _note(
       "rewards",
-      "Reward weights",
+      "Tracking",
       "Widths",
       "A width is the kernel tolerance: larger treats a miss more like a hit. A CURRICULUM badge means the Curriculum tab ramp owns that value.",
     ),
@@ -1932,7 +2038,7 @@ def _reward_fields() -> list[Field]:
     ("torso_contact", "force_ref"): "Newtons. The torso-contact penalty saturates at this force.",
     ("action_rate_l2", "weight"): "Sum of squared changes in the raw action. The tumble column is left out.",
     ("tumble_action_rate_l2", "weight"): "Squared change in the raw tumble action. A controller without knee tumble, including the 10-D controller, returns 0.",
-    ("climb_progress", "weight"): "Scales a term that rises toward 1 while the raw tumble action is above the knee tumble threshold from the Simulation tab, on a bump, inverse stairs, the terrace, or the cube field, with a positive forward command and an upward step under the robot or one scan cell outside it. At or below that threshold, including while the knees coast, it pays nothing. A drop pays nothing. Speed is along the integrated heading, so a swerve does not count. A stair still farther ahead pays nothing, and stairs down pay nothing.",
+    ("climb_progress", "weight"): "Scales a term that rises toward 1 while the raw tumble action is above the knee tumble threshold from the Simulation tab, on a bump, a barrier, inverse stairs, the terrace, or the cube field, with a positive forward command and an upward step under the robot or one scan cell outside it. At or below that threshold, including while the knees coast, it pays nothing. A drop pays nothing. Speed is along the integrated heading, so a swerve does not count. A stair still farther ahead pays nothing, and stairs down pay nothing.",
     ("climb_progress", "speed"): "Forward speed, in m/s. The term is about 0.6 here and near 1 at a few times this speed.",
     ("climb_progress", "min_height"): "Meters. A forward-adjacent ray pair under the robot, or one scan cell outside it, must rise by at least this. A drop does not count. One wheel radius is 0.11 m. Rays farther ahead are ignored.",
     ("predictive_tumble", "weight"): "Raw tumble action, capped at the tumble action cap, minus the knee tumble threshold. Positive only above that threshold. On the 10-D controller the mean of the four signed knee actions is capped the same way and is not shifted, so it is 0 at a zero mean, positive for a forward tumble, and negative for an anti-tumble. Front-left and back-right need a negative action. On while the forward command is at least 0.2 m/s and the height scan shows an upward step. Downward steps return 0.",
@@ -1953,9 +2059,10 @@ def _reward_fields() -> list[Field]:
     ("tumble_wheel_speed", "std"): "rad/s of the wheel velocity command. The penalty is about 0.6 times the weight when the root-mean-square command equals this width.",
     ("stand_still", "weight"): "Sum of absolute raw actions while the linear and yaw commands are both zero. A yaw-in-place command returns 0.",
     ("stuck", "weight"): "1 when the forward command is above 0.2 m/s and body forward speed is below 0.1 m/s. Otherwise 0.",
+    ("reverse_hacking", "weight"): "Ground speed along the integrated heading that opposes the forward command, in m/s. A forward command penalizes backward speed. A reverse command penalizes forward speed. Speed with the command, and a command near zero, return 0.",
     ("upright", "weight"): "1 + g_z on the torso: 0 when level, 1 on its side, 2 inverted. The 12-D controller reads the front torso. The other controllers read the rear torso.",
     ("body_roll_l2", "weight"): "Squared roll from upright, in rad². The 12-D controller reads the front torso. The other controllers read the rear torso.",
-    ("backward_pitch", "weight"): "Squared nose-up pitch past the deadzone, on the back torso. Nose-down pitch is 0. Active only while tumbling on stairs, the terrace, or a speed bump.",
+    ("backward_pitch", "weight"): "Squared nose-up pitch past the deadzone, on the back torso. Nose-down pitch is 0. Active only while tumbling on stairs, the terrace, a speed bump, or a barrier.",
     ("backward_pitch", "deadzone"): "Radians of nose-up pitch ignored before the penalty. π/6 rad is 30 degrees.",
   }
   for name, key, group, label, default, step, low, high in rows:
@@ -1996,7 +2103,7 @@ def _curriculum_fields() -> list[Field]:
       10,
       0,
       1_000_000,
-      "Learning iteration when round and square speed-bump columns open.",
+      "Learning iteration when round bumps, square bumps, and barriers open.",
     ),
     _num(
       ("curriculum", "promote_distance_m"), "curriculum", "Level advancement",
@@ -2156,6 +2263,11 @@ def _terrain_fields() -> list[Field]:
       path=("terrain", "bump_radii"), tab="terrain", group="Shape", label="Bump heights",
       kind="float_list", default=list(TEACHER_BUMP_HEIGHT_R), low=0, high=6, step=0.05,
       count_min=10, count_max=10, hint="Bump height in wheel radii. Ten values, from the easiest row to the hardest.",
+    ),
+    Field(
+      path=("terrain", "barrier_heights"), tab="terrain", group="Shape", label="Barrier heights",
+      kind="float_list", default=list(TEACHER_BARRIER_HEIGHT_M), low=0, high=2, step=0.01,
+      count_min=10, count_max=10, hint="Barrier height in meters. Ten values, from the easiest row to the hardest. Each row is one 1 m deep box.",
     ),
     _span(("terrain", "wave_amplitude"), "terrain", "Shape", "Wave amplitude", _WAVE_AMPLITUDE, 0.01, 0, 1, hint="Meters, from the easiest row to the hardest."),
     _num(("terrain", "wave_scale"), "terrain", "Shape", "Wave scale", TEACHER_WAVE_SCALE_M, 0.05, 0.2, 8, "Wavelength in meters. Larger values stretch the waves horizontally."),

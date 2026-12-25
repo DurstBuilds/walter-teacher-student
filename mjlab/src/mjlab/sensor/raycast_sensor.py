@@ -68,6 +68,13 @@ class GridPatternCfg:
   offset: tuple[float, float] = (0.0, 0.0)
   """Shift of the grid center in the frame's x and y, in meters."""
 
+  offset_z: float = 0.0
+  """Shift of every ray origin along the frame's z, in meters.
+
+  With ``ray_alignment="yaw"`` this stays world-vertical, so the grid keeps
+  the frame's x and y while the rays start higher.
+  """
+
   def generate_rays(
     self, mj_model: mujoco.MjModel | None, device: str
   ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -99,6 +106,7 @@ class GridPatternCfg:
     local_offsets = torch.zeros((num_rays, 3), device=device, dtype=torch.float32)
     local_offsets[:, 0] = grid_x.flatten()
     local_offsets[:, 1] = grid_y.flatten()
+    local_offsets[:, 2] = float(self.offset_z)
 
     # All rays share the same direction for grid pattern.
     direction = torch.tensor(self.direction, device=device, dtype=torch.float32)
